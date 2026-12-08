@@ -457,4 +457,88 @@ describe("IdentityV4", () => {
     // cleanup (remove whitelisted) to avoid affecting other tests
     await identity.removeWhitelisted(u.address);
   });
+
+  it("should allow reducing reverifyDaysOptions back to 1 interval for users with higher authCount", async () => {
+    await expect(identity.setReverifyDaysOptions([1, 7, 180])).not.reverted;
+
+    const u1 = signers[13];
+    const u2 = signers[14];
+    await identity.addWhitelisted(u1.address);
+    await identity.addWhitelisted(u2.address);
+
+    // Advance u1 to authCount = 1 and u2 to authCount = 2
+    await increaseTime(2 * 24 * 3600);
+    await identity.authenticate(u1.address);
+    await identity.authenticate(u2.address);
+    expect((await identity.identities(u1.address)).authCount).to.equal(1);
+    expect((await identity.identities(u2.address)).authCount).to.equal(1);
+
+    await increaseTime(8 * 24 * 3600);
+    await identity.authenticate(u2.address);
+    expect((await identity.identities(u2.address)).authCount).to.equal(2);
+
+    // Reduce verification periods back to a single interval [180]
+    await expect(identity.setReverifyDaysOptions([180])).not.reverted;
+    expect(await identity.authenticationPeriod()).to.equal(180);
+
+    // Users with authCount >= 1 must not revert on shouldReverify / isWhitelisted
+    expect(await identity.shouldReverify(u1.address, 10)).to.be.false;
+    expect(await identity.shouldReverify(u2.address, 10)).to.be.false;
+    expect(await identity.shouldReverify(u2.address, 180)).to.be.true;
+    expect(await identity.isWhitelisted(u1.address)).to.be.true;
+    expect(await identity.isWhitelisted(u2.address)).to.be.true;
+
+    // After 180 days, users require reverification and authenticate resets authCount to 0
+    await increaseTime(181 * 24 * 3600);
+    expect(await identity.isWhitelisted(u1.address)).to.be.false;
+    expect(await identity.isWhitelisted(u2.address)).to.be.false;
+
+    await identity.authenticate(u1.address);
+    await identity.authenticate(u2.address);
+    expect((await identity.identities(u1.address)).authCount).to.equal(0);
+    expect((await identity.identities(u2.address)).authCount).to.equal(0);
+    expect(await identity.isWhitelisted(u1.address)).to.be.true;
+    expect(await identity.isWhitelisted(u2.address)).to.be.true;
+
+    // Next cycle with 1 interval stays at authCount = 0
+    await increaseTime(181 * 24 * 3600);
+    expect(await identity.isWhitelisted(u2.address)).to.be.false;
+    await identity.authenticate(u2.address);
+    expect((await identity.identities(u2.address)).authCount).to.equal(0);
+    expect(await identity.isWhitelisted(u2.address)).to.be.true;
+
+    await identity.removeWhitelisted(u1.address);
+    await identity.removeWhitelisted(u2.address);
+  });
+
+  it("should clamp authCount when reducing reverifyDaysOptions to a shorter multi-interval schedule", async () => {
+    await expect(identity.setReverifyDaysOptions([1, 7, 180])).not.reverted;
+
+    const u = signers[15];
+    await identity.addWhitelisted(u.address);
+
+    // Advance u to authCount = 2
+    await increaseTime(2 * 24 * 3600);
+    await identity.authenticate(u.address);
+    await increaseTime(8 * 24 * 3600);
+    await identity.authenticate(u.address);
+    expect((await identity.identities(u.address)).authCount).to.equal(2);
+
+    // Reduce to 2 intervals [7, 180]
+    await expect(identity.setReverifyDaysOptions([7, 180])).not.reverted;
+
+    // authCount (2) should clamp to last index (1 -> 180 days)
+    expect(await identity.shouldReverify(u.address, 7)).to.be.false;
+    expect(await identity.shouldReverify(u.address, 180)).to.be.true;
+    expect(await identity.isWhitelisted(u.address)).to.be.true;
+
+    await increaseTime(181 * 24 * 3600);
+    expect(await identity.isWhitelisted(u.address)).to.be.false;
+
+    await identity.authenticate(u.address);
+    expect((await identity.identities(u.address)).authCount).to.equal(0);
+    expect(await identity.isWhitelisted(u.address)).to.be.true;
+
+    await identity.removeWhitelisted(u.address);
+  });
 });
