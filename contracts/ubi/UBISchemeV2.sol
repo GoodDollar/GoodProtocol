@@ -28,7 +28,7 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 	//last ubi claim of user
 	mapping(address => uint256) public lastClaimed;
 
-	// Starting UBI day of the current claim window.
+	// Current UBI day, also consumed by daily staking collection guards.
 	uint256 public currentDay;
 
 	//starting date of contract, used to determine the hour where daily ubi cycle starts
@@ -113,6 +113,8 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 	uint256 public pendingClaimPeriod;
 	// Starting UBI day at which the scheduled period takes effect.
 	uint256 public pendingClaimPeriodStartDay;
+	uint256 private _previousClaimPeriod;
+	bool private _hasCalculatedWindow;
 
 	// Emits when a withdraw has been succeded
 	event WithdrawFromDao(uint256 prevBalance, uint256 newBalance);
@@ -187,12 +189,14 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 
 	function _applyClaimPeriod() internal {
 		if (_claimPeriodChangeReady()) {
+			_previousClaimPeriod = _claimPeriod == 0 ? 1 : _claimPeriod;
 			_claimPeriod = pendingClaimPeriod;
 			_claimPeriodStartDay = pendingClaimPeriodStartDay;
 			pendingClaimPeriod = 0;
 			pendingClaimPeriodStartDay = 0;
 			currentCycleLength = 0;
 			dailyUbi = 0;
+			_hasCalculatedWindow = false;
 			emit ClaimPeriodSet(_claimPeriod);
 		}
 	}
@@ -206,6 +210,41 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 			: _claimPeriodStartDay;
 		return
 			startDay + ((today - startDay) / length) * length;
+	}
+
+	/**
+	 * @dev Returns the starting UBI day of the current shared claim window.
+	 */
+	function currentClaimDay() public view returns (uint256) {
+		return _currentClaimDay();
+	}
+
+	function _isWindowCalculated(uint256 day) internal view returns (bool) {
+		// Existing proxies have no flag; their cached payout or claims establish it.
+		return
+			!_claimPeriodChangeReady() &&
+			day == lastWithdrawDay &&
+			(_hasCalculatedWindow ||
+				dailyUbi > 0 ||
+				claimDay[day].amountOfClaimers > 0);
+	}
+
+	function _previousClaimers(
+		uint256 day,
+		uint256 length
+	) internal view returns (uint256) {
+		bool isPendingWindow = pendingClaimPeriod > 0 &&
+			day >= pendingClaimPeriodStartDay;
+		uint256 startDay = isPendingWindow
+			? pendingClaimPeriodStartDay
+			: _claimPeriodStartDay;
+		if (day == startDay) {
+			// Only the first window at a transition looks back by the old length.
+			length = isPendingWindow
+				? (_claimPeriod == 0 ? 1 : _claimPeriod)
+				: (_previousClaimPeriod == 0 ? 1 : _previousClaimPeriod);
+		}
+		return day < length ? 0 : claimDay[day - length].amountOfClaimers;
 	}
 
 	/**
@@ -292,14 +331,16 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 	/**
 	 * @dev Divides the claim-period pool by the estimated active users.
 	 * Cycle lengths remain in days; a window longer than the cycle receives
-	 * at most the entire balance.
+	 * at most the entire balance. Cycles renew early rather than allocate a
+	 * full claim window across the cycle's end.
 	 * @return The amount of GoodDollar the user can claim
 	 */
 	function distributionFormula() internal returns (uint256) {
 		_applyClaimPeriod();
 		setDay();
+		uint256 day = _currentClaimDay();
 		// Calculate once per shared claim window.
-		if (currentDay != lastWithdrawDay || dailyUbi == 0) {
+		if (!_isWindowCalculated(day)) {
 			IGoodDollar token = nativeToken();
 			uint256 currentBalance = token.balanceOf(address(this));
 			uint256 length = claimPeriod();
@@ -307,7 +348,7 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 			bool shouldStartCycle = _shouldStartCycle(
 				currentBalance,
 				nextDailyPool,
-				_cycleDaysAt(currentDay),
+				_cycleDaysAt(day),
 				length
 			);
 
@@ -320,18 +361,19 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 				}
 				dailyCyclePool = nextDailyPool;
 				currentCycleLength = cycleLength;
-				startOfCycle = periodStart + currentDay * 1 days;
+				startOfCycle = periodStart + day * 1 days;
 				emit UBICycleCalculated(
-					currentDay,
+					day,
 					currentBalance,
 					cycleLength,
 					dailyCyclePool
 				);
 			}
 
-			uint256 prevDayClaimers = claimDay[lastWithdrawDay].amountOfClaimers;
-			lastWithdrawDay = currentDay;
-			Funds storage funds = dailyUBIHistory[currentDay];
+			uint256 prevDayClaimers = _previousClaimers(day, length);
+			lastWithdrawDay = day;
+			_hasCalculatedWindow = true;
+			Funds storage funds = dailyUBIHistory[day];
 			funds.hasWithdrawn = shouldWithdrawFromDAO;
 			funds.openAmount = currentBalance;
 			dailyUbi =
@@ -340,7 +382,7 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 			//update minActiveUsers as claimers grow
 			minActiveUsers = (prevDayClaimers + minActiveUsers * 29) / 30; //smooth over claim windows
 
-			emit UBICalculated(currentDay, dailyUbi, block.number);
+			emit UBICalculated(day, dailyUbi, block.number);
 		}
 
 		return dailyUbi;
@@ -373,16 +415,18 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 	) internal view returns (bool) {
 		return
 			elapsedDays >= currentCycleLength ||
+			Math.min(length, cycleLength) > currentCycleLength - elapsedDays ||
+			balance < dailyCyclePool ||
 			nextPool > Math.mulDiv(dailyCyclePool, 105, 100) ||
 			balance <
 			Math.mulDiv(dailyCyclePool, cycleLength - elapsedDays, length);
 	}
 
 	/**
-	 * @dev Sets currentDay to the starting UBI day of the current claim window.
+	 * @dev Updates the daily counter independently of the claim window.
 	 */
 	function setDay() public {
-		uint256 day = _currentClaimDay();
+		uint256 day = (block.timestamp - periodStart) / (1 days);
 		if (day > currentDay) {
 			currentDay = day;
 			emit DaySet(day);
@@ -433,11 +477,12 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 		uint256 _amount
 	) internal {
 		// updates the stats
-		claimDay[currentDay].amountOfClaimers += 1;
-		claimDay[currentDay].hasClaimed[_account] = true;
+		uint256 day = _currentClaimDay();
+		claimDay[day].amountOfClaimers += 1;
+		claimDay[day].hasClaimed[_account] = true;
 		lastClaimed[_account] = block.timestamp;
 		totalClaimsPerUser[_account] += 1;
-		claimDay[currentDay].claimAmount += _amount;
+		claimDay[day].claimAmount += _amount;
 
 		emit UBIClaimed(_account, _amount);
 		IGoodDollar token = nativeToken();
@@ -451,7 +496,7 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 		uint256 currentBalance = nativeToken().balanceOf(address(this));
 		uint256 length = claimPeriod();
 		uint256 nextDay = _currentClaimDay();
-		if (nextDay == lastWithdrawDay && dailyUbi > 0) {
+		if (_isWindowCalculated(nextDay)) {
 			nextDay += length;
 		}
 		bool isPendingWindow = pendingClaimPeriod > 0 &&
@@ -482,7 +527,7 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 		_dailyUbi =
 			_dailyCyclePool /
 			max(
-				(claimDay[lastWithdrawDay].amountOfClaimers * reserveFactor) / 10000,
+				(_previousClaimers(nextDay, length) * reserveFactor) / 10000,
 				minActiveUsers
 			);
 
@@ -506,7 +551,7 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 		if (hasClaimed(whitelistedRoot)) return 0;
 
 		// Reuse the payout only if this window's distribution was calculated.
-		if (lastWithdrawDay == _currentClaimDay() && dailyUbi > 0) {
+		if (_isWindowCalculated(_currentClaimDay())) {
 			return dailyUbi;
 		}
 		return estimateNextDailyUBI();

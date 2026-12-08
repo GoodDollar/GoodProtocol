@@ -1,10 +1,11 @@
-import hre, { ethers, network as networkConfig } from "hardhat";
-import { loadFixture } from "@nomicfoundation/hardhat-network-helpers";
+import hre, { ethers, network as networkConfig, upgrades } from "hardhat";
+import { loadFixture, setBalance, setCode, takeSnapshot, time } from "@nomicfoundation/hardhat-network-helpers";
 import { FuseStakingV3 } from "../../types";
 import { expect } from "chai";
 import * as waffle from "ethereum-waffle";
 import { abi as ubiabi } from "../../artifacts/contracts/ubi/UBIScheme.sol/UBIScheme.json";
 import { BigNumber } from "ethers";
+import { createDAO } from "../helpers";
 export const NULL_ADDRESS = "0x0000000000000000000000000000000000000000";
 
 describe("FuseStakingV3", () => {
@@ -115,5 +116,57 @@ describe("FuseStakingV3", () => {
     const res = await staking["calcMaxFuseUSDCWithPriceImpact(uint256)"](ethers.utils.parseEther("10000"));
     expect(res.maxFuse).to.lt(ethers.utils.parseEther("1000"));
     expect(res.maxFuse).to.gt(ethers.utils.parseEther("450"));
+  });
+
+  it("collects once per day on consecutive days inside a weekly claim window", async () => {
+    const snapshot = await takeSnapshot();
+    try {
+      const { nameService, genericCall } = await createDAO();
+      const ubi = await upgrades.deployProxy(await ethers.getContractFactory("UBISchemeV2"), [nameService.address, 1000]);
+      await genericCall(ubi.address, ubi.interface.encodeFunctionData("setClaimPeriod", [7]));
+      const start = (await ubi.periodStart()).toNumber();
+      const windowDay = (await ubi.pendingClaimPeriodStartDay()).toNumber();
+      await time.increaseTo(start + windowDay * 86400);
+      await ubi.setDay();
+
+      const token = await waffle.deployMockContract(signers[0], (await hre.artifacts.readArtifact("IGoodDollar")).abi);
+      await token.mock.transfer.returns(true);
+      const collector = await (await ethers.getContractFactory("FuseStakingV3")).deploy();
+      await collector.initialize(uniswap.address, token.address);
+      await collector.setUBIScheme(ubi.address);
+
+      const consensusMock = await waffle.deployMockContract(signers[0], (await hre.artifacts.readArtifact("IConsensus")).abi);
+      const consensusAddress = await collector.consensus();
+      await setCode(consensusAddress, await ethers.provider.getCode(consensusMock.address));
+      const consensus = new ethers.Contract(
+        consensusAddress,
+        ["function __waffle__mockReturns(bytes callData, bytes returnData) external"],
+        signers[0]
+      );
+      await consensus.__waffle__mockReturns(
+        consensusMock.interface.getSighash("delegatedAmount"),
+        ethers.utils.defaultAbiCoder.encode(["uint256"], [0])
+      );
+      await collector.removeValidator(await collector.validators(0));
+      await uniswapPair.mock.getReserves.returns(ethers.utils.parseEther("1000000"), "1000000000000", 0);
+      const earnings = ethers.utils.parseEther("1");
+      const toSwap = earnings.mul(66667).div(100000);
+      await uniswap.mock.swapExactETHForTokens.returns([toSwap, 1000]);
+
+      await setBalance(collector.address, earnings);
+      await expect(collector.collectUBIInterest()).to.emit(collector, "UBICollected");
+      expect(await collector.lastDayCollected()).to.equal(windowDay);
+      await expect(collector.collectUBIInterest()).to.be.revertedWith("can collect only once in a ubi cycle");
+
+      await time.increaseTo(start + (windowDay + 1) * 86400);
+      await ubi.setDay();
+      expect(await ubi.currentDay()).to.equal(windowDay + 1);
+      expect(await ubi.currentClaimDay()).to.equal(windowDay);
+      await setBalance(collector.address, earnings);
+      await expect(collector.collectUBIInterest()).to.emit(collector, "UBICollected");
+      expect(await collector.lastDayCollected()).to.equal(windowDay + 1);
+    } finally {
+      await snapshot.restore();
+    }
   });
 });
