@@ -157,13 +157,19 @@ describe("proxyfactory", () => {
   describe("verifyProxyNotPoisoned", () => {
     const proxyAddr = "0x62B8B11039FcfE5aB0C56E502b1C372A3d2a9c7A";
     const proxyLower = proxyAddr.toLowerCase();
+    const unrelatedAddr = "0x9999999999999999999999999999999999999999";
     const deployTx = "0x1111111111111111111111111111111111111111111111111111111111111111";
+    const unrelatedTx = "0x4444444444444444444444444444444444444444444444444444444444444444";
     const initProxyTx = "0x2222222222222222222222222222222222222222222222222222222222222222";
     const initTokenTx = "0x3333333333333333333333333333333333333333333333333333333333333333";
     const attackerTx = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const postInitUserTx = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-    const makeMockProvider = (blocks: Record<number, { traces: any[]; txs?: string[] }>) => ({
+    const makeMockProvider = (
+      blocks: Record<number, { traces: any[]; txs?: string[]; hash?: string }>,
+      chainId = 42220
+    ) => ({
+      getNetwork: async () => ({ chainId }),
       send: async (method: string, params: any[]) => {
         expect(method).to.equal("debug_traceBlockByNumber");
         expect(params[1]).to.deep.equal({ tracer: "prestateTracer", tracerConfig: { diffMode: true } });
@@ -171,14 +177,18 @@ describe("proxyfactory", () => {
         return blocks[blockNum]?.traces || [];
       },
       getBlock: async (blockNum: number) => ({
+        hash: blocks[blockNum]?.hash || ethers.utils.hexZeroPad(ethers.utils.hexlify(blockNum), 32),
         transactions: blocks[blockNum]?.txs || []
       })
     });
 
-    it("passes when only deployer txs modify proxy and ignores txs after finalInitTxHash", async () => {
+    it("passes when only deployer txs modify proxy, ignores unrelated account txs and post-init txs", async () => {
       const mockProvider = makeMockProvider({
         100: {
-          traces: [{ txHash: deployTx, result: { pre: {}, post: { [proxyLower]: { code: "0x6080", nonce: 1 } } } }]
+          traces: [
+            { txHash: deployTx, result: { pre: {}, post: { [proxyLower]: { code: "0x6080", nonce: 1 } } } },
+            { txHash: unrelatedTx, result: { pre: {}, post: { [unrelatedAddr]: { nonce: 2, storage: { "0x01": "0x02" } } } } }
+          ]
         },
         101: {
           traces: [
@@ -220,13 +230,12 @@ describe("proxyfactory", () => {
         100: {
           traces: [
             { txHash: deployTx, result: { pre: {}, post: { [proxyLower]: { code: "0x6080", nonce: 1 } } } },
-            // Attacker router leaves _IMPLEMENTATION_SLOT == 0 (omitted in diffMode) but plants a hidden mapping slot
+            // Attacker leaves _IMPLEMENTATION_SLOT == 0 (omitted in diffMode) but plants a hidden mapping slot on proxy
             {
               txHash: attackerTx,
               result: {
                 pre: {},
                 post: {
-                  "0x9999999999999999999999999999999999999999": { nonce: 2 },
                   [proxyLower]: {
                     storage: { "0xabcdef0000000000000000000000000000000000000000000000000000000001": "0x01" }
                   }
@@ -278,6 +287,105 @@ describe("proxyfactory", () => {
         thrown = e;
       }
       expect(thrown?.message).to.include(attackerTx);
+    });
+
+    it("rejects pre-state code/nonce removal (e.g. selfdestruct) on proxy", async () => {
+      const mockProvider = makeMockProvider({
+        100: {
+          traces: [
+            { txHash: deployTx, result: { pre: {}, post: { [proxyLower]: { code: "0x6080", nonce: 1 } } } },
+            { txHash: attackerTx, result: { pre: { [proxyLower]: { code: "0x6080", nonce: 1 } }, post: {} } }
+          ]
+        }
+      });
+
+      let thrown: Error | undefined;
+      try {
+        await verifyProxyNotPoisoned(proxyAddr, [deployTx], 100, 100, undefined, mockProvider);
+      } catch (e: any) {
+        thrown = e;
+      }
+      expect(thrown?.message).to.include("CRITICAL: Unexpected state modification on proxy");
+      expect(thrown?.message).to.include(attackerTx);
+    });
+
+    it("rejects trace entries with per-tx errors or missing pre/post diffs", async () => {
+      const errProvider = makeMockProvider({
+        100: {
+          traces: [
+            { txHash: deployTx, result: { pre: {}, post: { [proxyLower]: { code: "0x6080" } } } },
+            { txHash: attackerTx, error: "execution timeout" }
+          ]
+        }
+      });
+
+      let thrown: Error | undefined;
+      try {
+        await verifyProxyNotPoisoned(proxyAddr, [deployTx], 100, 100, undefined, errProvider);
+      } catch (e: any) {
+        thrown = e;
+      }
+      expect(thrown?.message).to.include("Trace error");
+
+      const missingDiffProvider = makeMockProvider({
+        100: {
+          traces: [
+            { txHash: deployTx, result: { pre: {}, post: { [proxyLower]: { code: "0x6080" } } } },
+            { txHash: attackerTx, result: {} }
+          ]
+        }
+      });
+
+      thrown = undefined;
+      try {
+        await verifyProxyNotPoisoned(proxyAddr, [deployTx], 100, 100, undefined, missingDiffProvider);
+      } catch (e: any) {
+        thrown = e;
+      }
+      expect(thrown?.message).to.include("Missing pre/post state diff");
+    });
+
+    it("rejects mismatched traceProvider chainId, block hash, or missing expected deployment tx", async () => {
+      const traceProvider = makeMockProvider(
+        {
+          100: {
+            hash: "0x" + "aa".repeat(32),
+            traces: [{ txHash: unrelatedTx, result: { pre: {}, post: {} } }]
+          }
+        },
+        1
+      );
+      const refProviderSameChain = makeMockProvider(
+        {
+          100: { hash: "0x" + "bb".repeat(32), traces: [] }
+        },
+        1
+      );
+      const refProviderOtherChain = makeMockProvider({}, 42220);
+
+      let thrown: Error | undefined;
+      try {
+        await verifyProxyNotPoisoned(proxyAddr, [deployTx], 100, 100, undefined, traceProvider, refProviderOtherChain);
+      } catch (e: any) {
+        thrown = e;
+      }
+      expect(thrown?.message).to.include("chainId mismatch");
+
+      thrown = undefined;
+      try {
+        await verifyProxyNotPoisoned(proxyAddr, [deployTx], 100, 100, undefined, traceProvider, refProviderSameChain);
+      } catch (e: any) {
+        thrown = e;
+      }
+      expect(thrown?.message).to.include("Block hash mismatch");
+
+      thrown = undefined;
+      try {
+        await verifyProxyNotPoisoned(proxyAddr, [deployTx], 100, 100, undefined, traceProvider);
+      } catch (e: any) {
+        thrown = e;
+      }
+      expect(thrown?.message).to.include("Expected deployment/initialization tx(s) not observed");
     });
   });
 });

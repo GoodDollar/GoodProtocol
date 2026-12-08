@@ -159,6 +159,7 @@ describe("SuperGoodDollar - Celo fork agreement guards", function () {
     const gdaAddress = await host.getAgreementClass(
       ethers.utils.keccak256(ethers.utils.toUtf8Bytes("org.superfluid-finance.agreements.GeneralDistributionAgreement.v1"))
     );
+    // Verify GDAv1 does not escrow buffers in its own universal-index slot (account == gdaAddress)
     const gdaEscrowSlot = await gd.getAgreementStateSlot(gdaAddress, gdaAddress, 0, 2);
     expect(gdaEscrowSlot[0]).equal(ethers.constants.HashZero);
     expect(gdaEscrowSlot[1]).equal(ethers.constants.HashZero);
