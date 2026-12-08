@@ -4,6 +4,7 @@ import { BigNumber, Contract } from "ethers";
 import { expect } from "chai";
 
 import { ProxyFactory1967, ERC1967Proxy } from "../../types";
+import { verifyProxyNotPoisoned } from "../../scripts/multichain-deploy/helpers";
 const BN = ethers.BigNumber;
 const MaxUint256 = ethers.constants.MaxUint256;
 export const NULL_ADDRESS = ethers.constants.AddressZero;
@@ -151,5 +152,132 @@ describe("proxyfactory", () => {
       .proxy;
     proxy = await ethers.getContractAt("UpgradableMock", proxyAddr);
     expect(await proxy.owner()).to.eq(signers[2].address);
+  });
+
+  describe("verifyProxyNotPoisoned", () => {
+    const proxyAddr = "0x62B8B11039FcfE5aB0C56E502b1C372A3d2a9c7A";
+    const proxyLower = proxyAddr.toLowerCase();
+    const deployTx = "0x1111111111111111111111111111111111111111111111111111111111111111";
+    const initProxyTx = "0x2222222222222222222222222222222222222222222222222222222222222222";
+    const initTokenTx = "0x3333333333333333333333333333333333333333333333333333333333333333";
+    const attackerTx = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const postInitUserTx = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    const makeMockProvider = (blocks: Record<number, { traces: any[]; txs?: string[] }>) => ({
+      send: async (method: string, params: any[]) => {
+        expect(method).to.equal("debug_traceBlockByNumber");
+        expect(params[1]).to.deep.equal({ tracer: "prestateTracer", tracerConfig: { diffMode: true } });
+        const blockNum = parseInt(params[0], 16);
+        return blocks[blockNum]?.traces || [];
+      },
+      getBlock: async (blockNum: number) => ({
+        transactions: blocks[blockNum]?.txs || []
+      })
+    });
+
+    it("passes when only deployer txs modify proxy and ignores txs after finalInitTxHash", async () => {
+      const mockProvider = makeMockProvider({
+        100: {
+          traces: [{ txHash: deployTx, result: { pre: {}, post: { [proxyLower]: { code: "0x6080", nonce: 1 } } } }]
+        },
+        101: {
+          traces: [
+            {
+              txHash: initProxyTx,
+              result: {
+                pre: {},
+                post: {
+                  [proxyLower]: {
+                    storage: { "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc": "0x1234" }
+                  }
+                }
+              }
+            },
+            {
+              txHash: initTokenTx,
+              result: { pre: {}, post: { [proxyLower]: { storage: { "0x00": "0x01" } } } }
+            },
+            {
+              txHash: postInitUserTx,
+              result: { pre: {}, post: { [proxyLower]: { storage: { "0xdead": "0x64" } } } }
+            }
+          ]
+        }
+      });
+
+      await verifyProxyNotPoisoned(
+        proxyAddr,
+        [deployTx, initProxyTx, initTokenTx],
+        100,
+        101,
+        initTokenTx,
+        mockProvider
+      );
+    });
+
+    it("rejects 1-tx re-armed storage poisoning via internal call before initializeProxy", async () => {
+      const mockProvider = makeMockProvider({
+        100: {
+          traces: [
+            { txHash: deployTx, result: { pre: {}, post: { [proxyLower]: { code: "0x6080", nonce: 1 } } } },
+            // Attacker router leaves _IMPLEMENTATION_SLOT == 0 (omitted in diffMode) but plants a hidden mapping slot
+            {
+              txHash: attackerTx,
+              result: {
+                pre: {},
+                post: {
+                  "0x9999999999999999999999999999999999999999": { nonce: 2 },
+                  [proxyLower]: {
+                    storage: { "0xabcdef0000000000000000000000000000000000000000000000000000000001": "0x01" }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        101: {
+          traces: [
+            { txHash: initProxyTx, result: { pre: {}, post: { [proxyLower]: { storage: { "0x3608": "0x12" } } } } },
+            { txHash: initTokenTx, result: { pre: {}, post: { [proxyLower]: { storage: { "0x00": "0x01" } } } } }
+          ]
+        }
+      });
+
+      let thrown: Error | undefined;
+      try {
+        await verifyProxyNotPoisoned(
+          proxyAddr,
+          [deployTx, initProxyTx, initTokenTx],
+          100,
+          101,
+          initTokenTx,
+          mockProvider
+        );
+      } catch (e: any) {
+        thrown = e;
+      }
+      expect(thrown?.message).to.include("CRITICAL: Unexpected state modification on proxy");
+      expect(thrown?.message).to.include(attackerTx);
+    });
+
+    it("supports RPC responses without txHash on trace entries by falling back to block.transactions", async () => {
+      const mockProvider = makeMockProvider({
+        100: {
+          txs: [deployTx, attackerTx],
+          traces: [
+            { result: { pre: {}, post: { [proxyLower]: { code: "0x6080" } } } },
+            { result: { pre: { [proxyLower]: { storage: { "0x55": "0x01" } } }, post: {} } }
+          ]
+        }
+      });
+
+      let thrown: Error | undefined;
+      try {
+        await verifyProxyNotPoisoned(proxyAddr, [deployTx], 100, 100, undefined, mockProvider);
+      } catch (e: any) {
+        thrown = e;
+      }
+      expect(thrown?.message).to.include(attackerTx);
+    });
   });
 });

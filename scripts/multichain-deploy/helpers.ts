@@ -36,11 +36,94 @@ export const printDeploy = async (
     return c.deployed();
   }
   if (c.wait) {
-    await c.wait();
+    const receipt = await c.wait();
     console.log("tx done:", c.hash);
-    return c.wait();
+    return receipt;
   }
   return c;
+};
+
+export const verifyProxyNotPoisoned = async (
+  proxyAddress: string,
+  allowedTxHashes: string[],
+  fromBlock: number,
+  toBlock: number,
+  finalInitTxHash?: string,
+  customProvider?: any
+) => {
+  const target = proxyAddress.toLowerCase();
+  const allowed = new Set(allowedTxHashes.filter(Boolean).map(h => h.toLowerCase()));
+  const stopHash = finalInitTxHash?.toLowerCase();
+  const traceProvider =
+    customProvider ||
+    (process.env.TRACE_RPC_URL ? new ethers.providers.JsonRpcProvider(process.env.TRACE_RPC_URL) : ethers.provider);
+
+  console.log("verifying proxy not poisoned:", {
+    proxyAddress,
+    fromBlock,
+    toBlock,
+    allowedTxHashes: Array.from(allowed)
+  });
+
+  for (let blockNum = fromBlock; blockNum <= toBlock; blockNum++) {
+    const blockHex = ethers.utils.hexValue(blockNum);
+    let traces: any[];
+    try {
+      traces = await traceProvider.send("debug_traceBlockByNumber", [
+        blockHex,
+        { tracer: "prestateTracer", tracerConfig: { diffMode: true } }
+      ]);
+    } catch (err: any) {
+      const isLocalDev =
+        network.name === "hardhat" || network.name === "localhost" || network.name.startsWith("develop");
+      if (!customProvider && !process.env.TRACE_RPC_URL && isLocalDev) {
+        console.warn(
+          `skipping debug_traceBlockByNumber poison check on local network '${network.name}': ${err.message || err}`
+        );
+        return;
+      }
+      throw new Error(
+        `Failed to run debug_traceBlockByNumber (prestateTracer) at block ${blockNum} for proxy ${proxyAddress}. ` +
+          `Provide a debug-capable RPC via TRACE_RPC_URL. Underlying error: ${err.message || err}`
+      );
+    }
+
+    const needsBlockTxs = traces.some(entry => !entry?.txHash);
+    const block = needsBlockTxs ? await traceProvider.getBlock(blockNum) : undefined;
+
+    for (let i = 0; i < traces.length; i++) {
+      const entry = traces[i];
+      const txHash = (entry?.txHash || block?.transactions?.[i] || "").toLowerCase();
+      const diff = entry?.result ?? entry;
+      const postTarget = diff?.post
+        ? Object.entries<any>(diff.post).find(([k]) => k.toLowerCase() === target)?.[1]
+        : undefined;
+      const preTarget = diff?.pre
+        ? Object.entries<any>(diff.pre).find(([k]) => k.toLowerCase() === target)?.[1]
+        : undefined;
+
+      const modifiedTarget = Boolean(
+        (postTarget &&
+          (postTarget.code !== undefined ||
+            postTarget.nonce !== undefined ||
+            (postTarget.storage && Object.keys(postTarget.storage).length > 0))) ||
+          (preTarget?.storage && Object.keys(preTarget.storage).length > 0)
+      );
+
+      if (modifiedTarget && !allowed.has(txHash)) {
+        throw new Error(
+          `CRITICAL: Unexpected state modification on proxy ${proxyAddress} in block ${blockNum} by tx ${txHash}! ` +
+            `Possible UUPSProxy storage poisoning attack.`
+        );
+      }
+
+      if (stopHash && blockNum === toBlock && txHash === stopHash) {
+        break;
+      }
+    }
+  }
+
+  console.log("proxy verified clean (no unexpected state modifications):", proxyAddress);
 };
 
 export const countTotalGas = async (tx, name) => {
@@ -80,15 +163,21 @@ export const deploySuperGoodDollar = async (
     },
     []
   ).then(printDeploy)) as Contract;
+  const gdDeployReceipt: TransactionReceipt | undefined = (GoodDollarProxy as any).deployReceipt;
   console.log("supergoodollar proxy deployed:", GoodDollarProxy.address);
+  let gdInitProxyReceipt: TransactionReceipt | undefined;
   try {
-    await GoodDollarProxy.initializeProxy(SuperGoodDollar.address).then(printDeploy);
+    gdInitProxyReceipt = (await GoodDollarProxy.initializeProxy(SuperGoodDollar.address).then(
+      printDeploy
+    )) as TransactionReceipt;
   } catch (e) {
     console.log("failed initialized supergd proxy. probably already was init");
   }
   console.log("supergoodollar proxy initialized:", GoodDollarProxy.address);
   let OutFlowNFT = await ethers.getContractAt("ConstantOutflowNFT", ethers.constants.AddressZero);
   let InFlowNFT = await ethers.getContractAt("ConstantOutflowNFT", ethers.constants.AddressZero);
+  let outNftInitProxyReceipt: TransactionReceipt | undefined;
+  let inNftInitProxyReceipt: TransactionReceipt | undefined;
 
   if (withNFTs) {
     OutFlowNFT = (await deployDeterministic(
@@ -108,16 +197,37 @@ export const deploySuperGoodDollar = async (
     ).then(printDeploy)) as Contract;
 
     console.log("initializing superfluid nfts proxies");
-    await OutFlowNFT.initializeProxy(superfluidOutflowNFTLogic);
-    await InFlowNFT.initializeProxy(superfluidInflowNFTLogic);
+    outNftInitProxyReceipt = (await OutFlowNFT.initializeProxy(superfluidOutflowNFTLogic).then(
+      printDeploy
+    )) as TransactionReceipt;
+    inNftInitProxyReceipt = (await InFlowNFT.initializeProxy(superfluidInflowNFTLogic).then(
+      printDeploy
+    )) as TransactionReceipt;
   }
+  let gdInitReceipt: TransactionReceipt | undefined;
   console.log("initializing supergooddollar");
   try {
-    await SuperGoodDollar.attach(GoodDollarProxy.address)[
+    gdInitReceipt = (await SuperGoodDollar.attach(GoodDollarProxy.address)[
       "initialize(string,string,uint256,address,address,address,address)"
-    ](...tokenArgs);
+    ](...tokenArgs).then(printDeploy)) as TransactionReceipt;
   } catch (e) {
     console.log("failed initializing supergd. probably already was init");
+  }
+
+  if (gdDeployReceipt) {
+    const gdEndBlock =
+      gdInitReceipt?.blockNumber ?? gdInitProxyReceipt?.blockNumber ?? (await ethers.provider.getBlockNumber());
+    await verifyProxyNotPoisoned(
+      GoodDollarProxy.address,
+      [
+        gdDeployReceipt.transactionHash,
+        gdInitProxyReceipt?.transactionHash,
+        gdInitReceipt?.transactionHash
+      ].filter(Boolean) as string[],
+      gdDeployReceipt.blockNumber,
+      gdEndBlock,
+      gdInitReceipt?.transactionHash
+    );
   }
 
   const GoodDollar = await ethers.getContractAt("ISuperGoodDollar", GoodDollarProxy.address);
@@ -128,20 +238,52 @@ export const deploySuperGoodDollar = async (
     const constantOutflowNFT = await ethers.getContractAt("ConstantOutflowNFT", OutFlowNFT.address);
 
     console.log("initializing inflow and outflow nfts");
-    await constantOutflowNFT
+    const outNftInitReceipt = (await constantOutflowNFT
       .attach(OutFlowNFT.address)
       .initialize(
         GoodDollarProxy.address,
         (await GoodDollar.symbol()) + " Outflow NFT",
         (await GoodDollar.symbol()) + " COF"
-      );
-    await constantInflowNFT
+      )
+      .then(printDeploy)) as TransactionReceipt;
+    const inNftInitReceipt = (await constantInflowNFT
       .attach(InFlowNFT.address)
       .initialize(
         GoodDollarProxy.address,
         (await GoodDollar.symbol()) + " Inflow NFT",
         (await GoodDollar.symbol()) + " CIF"
+      )
+      .then(printDeploy)) as TransactionReceipt;
+
+    const outNftDeployReceipt: TransactionReceipt | undefined = (OutFlowNFT as any).deployReceipt;
+    if (outNftDeployReceipt) {
+      await verifyProxyNotPoisoned(
+        OutFlowNFT.address,
+        [
+          outNftDeployReceipt.transactionHash,
+          outNftInitProxyReceipt?.transactionHash,
+          outNftInitReceipt?.transactionHash
+        ].filter(Boolean) as string[],
+        outNftDeployReceipt.blockNumber,
+        outNftInitReceipt?.blockNumber ?? outNftInitProxyReceipt?.blockNumber ?? outNftDeployReceipt.blockNumber,
+        outNftInitReceipt?.transactionHash
       );
+    }
+
+    const inNftDeployReceipt: TransactionReceipt | undefined = (InFlowNFT as any).deployReceipt;
+    if (inNftDeployReceipt) {
+      await verifyProxyNotPoisoned(
+        InFlowNFT.address,
+        [
+          inNftDeployReceipt.transactionHash,
+          inNftInitProxyReceipt?.transactionHash,
+          inNftInitReceipt?.transactionHash
+        ].filter(Boolean) as string[],
+        inNftDeployReceipt.blockNumber,
+        inNftInitReceipt?.blockNumber ?? inNftInitProxyReceipt?.blockNumber ?? inNftDeployReceipt.blockNumber,
+        inNftInitReceipt?.transactionHash
+      );
+    }
   }
   return GoodDollar;
 };
@@ -192,12 +334,14 @@ export const deployDeterministic = async (
       console.log("implementation deployed:", contract.name, impl.address);
       await countTotalGas(tx, contract.name);
       let tx2;
+      let nonAtomicDeployReceipt: TransactionReceipt | undefined;
+      let nonAtomicInitReceipt: TransactionReceipt | undefined;
       try {
         if (contract.withProxyFactory === false) {
           console.log("deploying proxy without proxy factory", { salt, impl: impl.address, encoded });
           const proxy = await ethers.getContractFactory("contracts/utils/ProxyFactory1967.sol:ERC1967Proxy");
           tx2 = await proxyFactory.deployCode(salt, proxy.bytecode, GAS_SETTINGS);
-          await tx2.wait();
+          nonAtomicDeployReceipt = await tx2.wait();
           console.log("proxy deployed initializing...", contract.name, proxyAddr, tx2.hash);
           tx2 = await proxy.attach(proxyAddr).initialize(impl.address, encoded);
           console.log("proxy initialized:", contract.name, proxyAddr, tx2.hash);
@@ -207,8 +351,22 @@ export const deployDeterministic = async (
         }
         await countTotalGas(tx2, contract.name);
         const deployTx = await tx2.wait();
+        if (nonAtomicDeployReceipt) {
+          nonAtomicInitReceipt = deployTx;
+        }
       } catch (e) {
         console.error("failed to deploy proxy, assuming it exists...", e);
+      }
+
+      if (nonAtomicDeployReceipt) {
+        const endBlock = nonAtomicInitReceipt?.blockNumber ?? (await ethers.provider.getBlockNumber());
+        await verifyProxyNotPoisoned(
+          proxyAddr,
+          [nonAtomicDeployReceipt.transactionHash, nonAtomicInitReceipt?.transactionHash].filter(Boolean) as string[],
+          nonAtomicDeployReceipt.blockNumber,
+          endBlock,
+          nonAtomicInitReceipt?.transactionHash
+        );
       }
 
       console.log("proxy deployed:", contract.name, proxyAddr);
@@ -236,7 +394,9 @@ export const deployDeterministic = async (
 
       console.log("proxy deployed:", contract.name, proxyAddr);
 
-      return Contract.attach(proxyAddr);
+      const attached = Contract.attach(proxyAddr);
+      (attached as any).deployReceipt = deployTx;
+      return attached;
     }
   } catch (e) {
     console.log("Failed deploying contract:", { contract });
