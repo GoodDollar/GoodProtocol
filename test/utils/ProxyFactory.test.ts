@@ -178,16 +178,25 @@ describe("proxyfactory", () => {
       },
       getBlock: async (blockNum: number) => ({
         hash: blocks[blockNum]?.hash || ethers.utils.hexZeroPad(ethers.utils.hexlify(blockNum), 32),
-        transactions: blocks[blockNum]?.txs || []
+        transactions: blocks[blockNum]?.txs ?? (blocks[blockNum]?.traces || []).map(t => t.txHash)
       })
     });
 
-    it("passes when only deployer txs modify proxy, ignores unrelated account txs and post-init txs", async () => {
+    it("passes when only deployer txs modify proxy, ignores unrelated account txs, native balance transfers, and post-init txs", async () => {
+      const nativeTransferTx = "0x5555555555555555555555555555555555555555555555555555555555555555";
       const mockProvider = makeMockProvider({
         100: {
           traces: [
             { txHash: deployTx, result: { pre: {}, post: { [proxyLower]: { code: "0x6080", nonce: 1 } } } },
-            { txHash: unrelatedTx, result: { pre: {}, post: { [unrelatedAddr]: { nonce: 2, storage: { "0x01": "0x02" } } } } }
+            { txHash: unrelatedTx, result: { pre: {}, post: { [unrelatedAddr]: { nonce: 2, storage: { "0x01": "0x02" } } } } },
+            // In prestateTracer diffMode, a pure native-token transfer keeps original code/nonce in pre and only balance in post
+            {
+              txHash: nativeTransferTx,
+              result: {
+                pre: { [proxyLower]: { balance: "0x0", code: "0x6080", nonce: 1 } },
+                post: { [proxyLower]: { balance: "0xde0b6b3a7640000" } }
+              }
+            }
           ]
         },
         101: {
@@ -386,6 +395,47 @@ describe("proxyfactory", () => {
         thrown = e;
       }
       expect(thrown?.message).to.include("Expected deployment/initialization tx(s) not observed");
+    });
+
+    it("rejects incomplete trace responses and out-of-order trace txHashes", async () => {
+      const incompleteProvider = makeMockProvider({
+        100: {
+          traces: [{ txHash: deployTx, result: { pre: {}, post: { [proxyLower]: { code: "0x6080", nonce: 1 } } } }]
+        },
+        101: {
+          txs: [attackerTx],
+          traces: []
+        },
+        102: {
+          traces: [{ txHash: initTokenTx, result: { pre: {}, post: { [proxyLower]: { storage: { "0x00": "0x01" } } } } }]
+        }
+      });
+
+      let thrown: Error | undefined;
+      try {
+        await verifyProxyNotPoisoned(proxyAddr, [deployTx, initTokenTx], 100, 102, initTokenTx, incompleteProvider);
+      } catch (e: any) {
+        thrown = e;
+      }
+      expect(thrown?.message).to.include("Incomplete trace response");
+
+      const reorderedProvider = makeMockProvider({
+        100: {
+          txs: [deployTx, unrelatedTx],
+          traces: [
+            { txHash: unrelatedTx, result: { pre: {}, post: {} } },
+            { txHash: deployTx, result: { pre: {}, post: { [proxyLower]: { code: "0x6080", nonce: 1 } } } }
+          ]
+        }
+      });
+
+      thrown = undefined;
+      try {
+        await verifyProxyNotPoisoned(proxyAddr, [deployTx], 100, 100, undefined, reorderedProvider);
+      } catch (e: any) {
+        thrown = e;
+      }
+      expect(thrown?.message).to.include("Trace txHash mismatch");
     });
   });
 });
