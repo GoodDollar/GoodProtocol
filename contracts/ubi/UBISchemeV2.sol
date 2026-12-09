@@ -167,6 +167,8 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 	/**
 	 * @dev Schedules a new window length from the end of the current window.
 	 * Replaces any pending change. Before UBI starts, takes effect at periodStart.
+	 * Upgrade ClaimersDistribution to timestamp-based deduplication before
+	 * enabling multi-day windows when GDAO_CLAIMERS is configured.
 	 * @param _newPeriod the claim period in UBI days
 	 */
 	function setClaimPeriod(uint256 _newPeriod) public {
@@ -378,9 +380,9 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 			funds.openAmount = currentBalance;
 			dailyUbi =
 				dailyCyclePool /
-				max((prevDayClaimers * reserveFactor) / 10000, minActiveUsers);
+				max((prevDayClaimers * reserveFactor) / 10000, max(minActiveUsers, 1));
 			//update minActiveUsers as claimers grow
-			minActiveUsers = (prevDayClaimers + minActiveUsers * 29) / 30; //smooth over claim windows
+			minActiveUsers = max((prevDayClaimers + minActiveUsers * 29) / 30, 1); //smooth over claim windows
 
 			emit UBICalculated(day, dailyUbi, block.number);
 		}
@@ -528,7 +530,7 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 			_dailyCyclePool /
 			max(
 				(_previousClaimers(nextDay, length) * reserveFactor) / 10000,
-				minActiveUsers
+				max(minActiveUsers, 1)
 			);
 
 		return _dailyUbi;

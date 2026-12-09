@@ -896,6 +896,38 @@ describe("UBISchemeV2", () => {
       await expect(scheme.connect(claimer5).claim()).to.emit(scheme, "UBIClaimed").withArgs(claimer5.address, afterEmptyWindow);
     });
 
+    it("keeps claims and estimates available after repeated empty preceding windows", async () => {
+      const { scheme, windowStart } = await deployPeriodUbi(7, 30, 2);
+      for (let window = 0; window < 5; window++) {
+        if (window > 0) await time.increaseTo(windowStart + window * 14 * ONE_DAY);
+        const estimate = await scheme.connect(claimer5)["checkEntitlement()"]();
+        await expect(scheme.connect(claimer5).claim()).to.emit(scheme, "UBIClaimed").withArgs(claimer5.address, estimate);
+        expect(await scheme.minActiveUsers()).to.equal(1);
+        await expect(scheme.estimateNextDailyUBI()).not.to.be.reverted;
+      }
+    });
+
+    it("recovers a legacy proxy whose minimum is already zero without initialization", async () => {
+      const legacy = await upgrades.deployProxy(await ethers.getContractFactory("UBISchemeV2Legacy"), [
+        nameService.address, 0
+      ], { kind: "uups" });
+      await goodDollar.mint(legacy.address, 30000000);
+      const start = (await legacy.periodStart()).toNumber();
+      const nextDay = Math.floor(((await time.latest()) - start) / ONE_DAY) + 1;
+      await time.increaseTo(start + nextDay * ONE_DAY);
+      const factory = await ethers.getContractFactory("UBISchemeV2");
+      await upgrades.validateUpgrade(legacy.address, factory, { kind: "uups" });
+      const implementation = await factory.deploy();
+      await genericCall(legacy.address, legacy.interface.encodeFunctionData("upgradeTo", [implementation.address]));
+      const upgraded = factory.attach(legacy.address);
+      expect(await upgraded.minActiveUsers()).to.equal(0);
+      const estimate = await upgraded.connect(claimer5)["checkEntitlement()"]();
+      expect(estimate).to.equal(1000000);
+      expect(await upgraded.estimateNextDailyUBI()).to.equal(estimate);
+      await expect(upgraded.connect(claimer5).claim()).to.emit(upgraded, "UBIClaimed").withArgs(claimer5.address, estimate);
+      expect(await upgraded.minActiveUsers()).to.equal(1);
+    });
+
     it("preserves populated legacy proxy state and schedules its first transition without initialization", async () => {
       const legacyFactory = await ethers.getContractFactory("UBISchemeV2Legacy");
       const legacy = await upgrades.deployProxy(legacyFactory, [nameService.address, 1000], { kind: "uups" });

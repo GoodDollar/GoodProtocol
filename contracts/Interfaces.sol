@@ -325,6 +325,8 @@ interface IUBIScheme {
 	function periodStart() external view returns (uint256);
 
 	function hasClaimed(address claimer) external view returns (bool);
+
+	function lastClaimed(address claimer) external view returns (uint256);
 }
 
 interface IFirstClaimPool {

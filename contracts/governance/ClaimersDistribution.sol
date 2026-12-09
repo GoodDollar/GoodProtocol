@@ -74,7 +74,8 @@ contract ClaimersDistribution is DAOUpgradeableContract {
 	}
 
 	/**
-	 * @dev increase user count of claims if he claimed today. (called automatically by latest version of UBIScheme)
+	 * @dev Records each actual UBI claim once, independently of daily or multi-day windows.
+	 * Called automatically by UBIScheme, or permissionlessly after a missed callback.
 	 * @param _claimer the user to update
 	 */
 	function updateClaim(address _claimer) external {
@@ -84,8 +85,7 @@ contract ClaimersDistribution is DAOUpgradeableContract {
 			"ClaimersDistribution: didn't claim today"
 		);
 		require(
-			ubi.currentDay() * 1 days + ubi.periodStart() >
-				lastUpdated[_claimer],
+			ubi.lastClaimed(_claimer) > lastUpdated[_claimer],
 			"ClaimersDistribution: already updated"
 		);
 		_updateMonth();

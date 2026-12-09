@@ -1,5 +1,5 @@
 import { ethers, upgrades } from "hardhat";
-import { loadFixture } from "@nomicfoundation/hardhat-network-helpers";
+import { loadFixture, time } from "@nomicfoundation/hardhat-network-helpers";
 import { expect } from "chai";
 import { ClaimersDistribution, GReputation } from "../../types";
 import { createDAO, deployUBI, advanceBlocks, increaseTime } from "../helpers";
@@ -85,6 +85,86 @@ describe("ClaimersDistribution", () => {
     await addWhitelisted(claimer3.address, "claimer3");
 
     await increaseTime(60 * 60 * 24);
+  });
+
+  describe("ClaimersDistribution with weekly UBI", () => {
+    const ONE_DAY = 86400;
+    const ONE_MONTH = 30 * ONE_DAY;
+
+    async function weeklyClaims() {
+      const dao = await createDAO("regular");
+      const [, alice, bob] = await ethers.getSigners();
+      const ubi = await upgrades.deployProxy(await ethers.getContractFactory("UBISchemeV2"), [
+        dao.nameService.address, 1000
+      ]);
+      const distribution = await upgrades.deployProxy(await ethers.getContractFactory("ClaimersDistribution"), [
+        dao.nameService.address
+      ], { kind: "uups" });
+      await dao.setDAOAddress("UBISCHEME", ubi.address);
+      await dao.setDAOAddress("GDAO_CLAIMERS", distribution.address);
+      await dao.addWhitelisted(alice.address, "weekly-alice");
+      await dao.addWhitelisted(bob.address, "weekly-bob");
+      const token = await ethers.getContractAt("IGoodDollar", dao.gd);
+      await token.mint(ubi.address, 30000000);
+      const monthStart = (Math.floor((await time.latest()) / ONE_MONTH) + 2) * ONE_MONTH;
+      await time.increaseTo(monthStart - 3 * ONE_DAY);
+      await dao.genericCall(ubi.address, ubi.interface.encodeFunctionData("setClaimPeriod", [7]));
+      const windowDay = (await ubi.pendingClaimPeriodStartDay()).toNumber();
+      const windowStart = (await ubi.periodStart()).toNumber() + windowDay * ONE_DAY;
+      await time.increaseTo(windowStart);
+      return { dao, ubi, distribution, alice, bob, windowDay, windowStart };
+    }
+
+    it("counts each actual claim once despite daily updates and a month boundary", async () => {
+      const { dao, ubi, distribution, alice, bob, windowDay, windowStart } = await loadFixture(weeklyClaims);
+      await ubi.connect(alice).claim();
+      await ubi.connect(bob).claim();
+      const month = await distribution.currentMonth();
+      const lastUpdated = await distribution.lastUpdated(alice.address);
+      for (let day = 1; day < 7; day++) {
+        await time.increaseTo(windowStart + day * ONE_DAY);
+        await ubi.setDay();
+        expect(await ubi.currentDay()).to.equal(windowDay + day);
+        expect(await ubi.hasClaimed(alice.address)).to.equal(true);
+        await expect(distribution.updateClaim(alice.address)).to.be.revertedWith(
+          "ClaimersDistribution: already updated"
+        );
+        expect(await distribution.lastUpdated(alice.address)).to.equal(lastUpdated);
+        expect(await distribution.getMonthClaims(alice.address)).to.equal(1);
+        expect((await distribution.months(month)).totalClaims).to.equal(2);
+        expect((await distribution.months(month.add(1))).totalClaims).to.equal(0);
+      }
+
+      await time.increaseTo(windowStart + 7 * ONE_DAY);
+      await ubi.connect(alice).claim();
+      await ubi.connect(bob).claim();
+      expect(await distribution.currentMonth()).to.equal(month.add(1));
+      expect(await distribution.getMonthClaims(alice.address)).to.equal(1);
+      expect((await distribution.months(month.add(1))).totalClaims).to.equal(2);
+      const rep = await ethers.getContractAt("GReputation", dao.reputation);
+      expect(await rep.balanceOfLocal(alice.address)).to.equal(ethers.utils.parseEther("2000000"));
+      expect(await rep.balanceOfLocal(bob.address)).to.equal(ethers.utils.parseEther("2000000"));
+    });
+
+    it("records a missed callback later in the window but never records that claim twice", async () => {
+      const { dao, ubi, distribution, alice, windowStart } = await loadFixture(weeklyClaims);
+      await dao.setDAOAddress("GDAO_CLAIMERS", ethers.constants.AddressZero);
+      await ubi.connect(alice).claim();
+      expect(await distribution.getMonthClaims(alice.address)).to.equal(0);
+      await dao.setDAOAddress("GDAO_CLAIMERS", distribution.address);
+      await time.increaseTo(windowStart + 3 * ONE_DAY);
+      await ubi.setDay();
+      await distribution.updateClaim(alice.address);
+      expect(await distribution.getMonthClaims(alice.address)).to.equal(1);
+      await time.increaseTo(windowStart + 4 * ONE_DAY);
+      await ubi.setDay();
+      await expect(distribution.updateClaim(alice.address)).to.be.revertedWith(
+        "ClaimersDistribution: already updated"
+      );
+      await time.increaseTo(windowStart + 7 * ONE_DAY);
+      await ubi.connect(alice).claim();
+      expect(await distribution.getMonthClaims(alice.address)).to.equal(2);
+    });
   });
 
   it("should initialize with monthly distribution", async () => {
