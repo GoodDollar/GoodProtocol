@@ -67,10 +67,30 @@ const isRecordedInRelease = (address: string, targetNetwork = network.name) => {
   return Object.values(netRelease).some(v => typeof v === "string" && v.toLowerCase() === target);
 };
 
+const validatePrestateTraceEntry = (entry: any, blockNum: number, index: number, context: string) => {
+  if (!entry || typeof entry !== "object") {
+    throw new Error(`Invalid trace entry at index ${index} in block ${blockNum} (${context})`);
+  }
+  if (entry.error) {
+    throw new Error(`Trace error in block ${blockNum} at index ${index} (${context}): ${entry.error}`);
+  }
+  const diff = entry.result ?? entry;
+  if (
+    !diff ||
+    typeof diff !== "object" ||
+    !diff.pre ||
+    typeof diff.pre !== "object" ||
+    !diff.post ||
+    typeof diff.post !== "object"
+  ) {
+    throw new Error(`Missing pre/post state diff in block ${blockNum} at index ${index} (${context})`);
+  }
+  return diff;
+};
+
 export const assertTraceProviderReady = async (customProvider?: any, refProvider: any = ethers.provider) => {
   const traceProvider = getTraceProvider(customProvider);
-  const blockNum = await refProvider.getBlockNumber();
-  const blockHex = ethers.utils.hexValue(blockNum);
+  const latestBlockNum = await refProvider.getBlockNumber();
 
   if (traceProvider !== refProvider) {
     const [refNet, traceNet] = await Promise.all([refProvider.getNetwork(), traceProvider.getNetwork()]);
@@ -82,12 +102,29 @@ export const assertTraceProviderReady = async (customProvider?: any, refProvider
   }
 
   try {
+    // Probe latest block (stepping back up to 5 blocks if empty) so we validate real entry diff shapes when available
+    let probeBlockNum = latestBlockNum;
+    let probeBlock = await traceProvider.getBlock(probeBlockNum);
+    for (let step = 0; step < 5 && probeBlockNum > 0 && (!probeBlock?.transactions || probeBlock.transactions.length === 0); step++) {
+      probeBlockNum -= 1;
+      probeBlock = await traceProvider.getBlock(probeBlockNum);
+    }
+
+    const blockHex = ethers.utils.hexValue(probeBlockNum);
     const traces = await traceProvider.send("debug_traceBlockByNumber", [
       blockHex,
       { tracer: "prestateTracer", tracerConfig: { diffMode: true } }
     ]);
     if (!Array.isArray(traces)) {
       throw new Error(`Unexpected debug_traceBlockByNumber response type: ${typeof traces}`);
+    }
+    if (probeBlock?.transactions && traces.length !== probeBlock.transactions.length) {
+      throw new Error(
+        `Incomplete trace response at block ${probeBlockNum}: expected ${probeBlock.transactions.length} trace(s), got ${traces.length}`
+      );
+    }
+    for (let i = 0; i < traces.length; i++) {
+      validatePrestateTraceEntry(traces[i], probeBlockNum, i, "pre-flight");
     }
     return true;
   } catch (err: any) {
@@ -210,25 +247,7 @@ export const verifyProxyNotPoisoned = async (
         );
       }
       const txHash = expectedTxHash;
-      if (entry.error) {
-        throw new Error(
-          `Trace error in block ${blockNum} for tx ${txHash} while verifying proxy ${proxyAddress}: ${entry.error}`
-        );
-      }
-
-      const diff = entry.result ?? entry;
-      if (
-        !diff ||
-        typeof diff !== "object" ||
-        !diff.pre ||
-        typeof diff.pre !== "object" ||
-        !diff.post ||
-        typeof diff.post !== "object"
-      ) {
-        throw new Error(
-          `Missing pre/post state diff in block ${blockNum} for tx ${txHash} while verifying proxy ${proxyAddress}`
-        );
-      }
+      const diff = validatePrestateTraceEntry(entry, blockNum, i, `tx ${txHash} on proxy ${proxyAddress}`);
 
       const postTarget = Object.entries<any>(diff.post).find(([k]) => k.toLowerCase() === target)?.[1];
       const preTarget = Object.entries<any>(diff.pre).find(([k]) => k.toLowerCase() === target)?.[1];
@@ -569,7 +588,7 @@ export const deployDeterministic = async (
           nonAtomicInitReceipt = deployTx;
         }
       } catch (e) {
-        if (nonAtomicDeployReceipt) {
+        if (contract.withProxyFactory === false) {
           nonAtomicInitError = e;
         }
         console.error("failed to deploy proxy, assuming it exists...", e);
@@ -587,6 +606,8 @@ export const deployDeterministic = async (
         if (nonAtomicInitError) {
           throw nonAtomicInitError;
         }
+      } else if (nonAtomicInitError) {
+        throw nonAtomicInitError;
       }
 
       console.log("proxy deployed:", contract.name, proxyAddr);

@@ -4,7 +4,7 @@ import { BigNumber, Contract } from "ethers";
 import { expect } from "chai";
 
 import { ProxyFactory1967, ERC1967Proxy } from "../../types";
-import { verifyProxyNotPoisoned } from "../../scripts/multichain-deploy/helpers";
+import { assertTraceProviderReady, verifyProxyNotPoisoned } from "../../scripts/multichain-deploy/helpers";
 const BN = ethers.BigNumber;
 const MaxUint256 = ethers.constants.MaxUint256;
 export const NULL_ADDRESS = ethers.constants.AddressZero;
@@ -169,6 +169,7 @@ describe("proxyfactory", () => {
       blocks: Record<number, { traces: any[]; txs?: string[]; hash?: string }>,
       chainId = 42220
     ) => ({
+      getBlockNumber: async () => Math.max(...Object.keys(blocks).map(Number), 0),
       getNetwork: async () => ({ chainId }),
       send: async (method: string, params: any[]) => {
         expect(method).to.equal("debug_traceBlockByNumber");
@@ -436,6 +437,36 @@ describe("proxyfactory", () => {
         thrown = e;
       }
       expect(thrown?.message).to.include("Trace txHash mismatch");
+    });
+
+    it("assertTraceProviderReady rejects pre-flight entries with errors or missing pre/post diffs", async () => {
+      const okProvider = makeMockProvider({
+        100: { traces: [{ txHash: deployTx, result: { pre: {}, post: {} } }] }
+      });
+      expect(await assertTraceProviderReady(okProvider, okProvider)).to.equal(true);
+
+      const errProvider = makeMockProvider({
+        100: { traces: [{ txHash: deployTx, error: "unsupported tracer" }] }
+      });
+      let thrown: Error | undefined;
+      try {
+        await assertTraceProviderReady(errProvider, errProvider);
+      } catch (e: any) {
+        thrown = e;
+      }
+      expect(thrown?.message).to.include("Trace RPC pre-flight failed");
+      expect(thrown?.message).to.include("unsupported tracer");
+
+      const badShapeProvider = makeMockProvider({
+        100: { traces: [{ txHash: deployTx, result: { foo: "bar" } }] }
+      });
+      thrown = undefined;
+      try {
+        await assertTraceProviderReady(badShapeProvider, badShapeProvider);
+      } catch (e: any) {
+        thrown = e;
+      }
+      expect(thrown?.message).to.include("Missing pre/post state diff");
     });
   });
 });
