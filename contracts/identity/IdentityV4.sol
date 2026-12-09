@@ -232,7 +232,9 @@ contract IdentityV4 is
 		uint daysSinceAuth
 	) public view returns (bool) {
 		uint32 authCount = identities[account].authCount;
-
+		authCount = authCount > reverifyDaysOptions.length - 1
+			? uint32(reverifyDaysOptions.length - 1)
+			: authCount;
 		uint reverifyAfterDays = reverifyDaysOptions[authCount];
 		if (daysSinceAuth >= reverifyAfterDays) return true;
 
