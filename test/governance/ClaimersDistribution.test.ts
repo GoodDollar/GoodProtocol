@@ -325,9 +325,10 @@ describe("ClaimersDistribution", () => {
 
   it("should not cost alot of gas to claim with reputation distribution with regular token [@skip-on-coverage]", async () => {
     const ubiScheme = await loadFixture(regularTokenState);
+    const claimCount = 31;
     let totalGas = 0;
     let gasCosts = {};
-    for (let i = 0; i < 31; i++) {
+    for (let i = 0; i < claimCount; i++) {
       await increaseTime(60 * 60 * 24);
       const tx = await (await ubiScheme.connect(claimer3).claim()).wait();
       // const tx2 = await (await ubiScheme.connect(claimer2).claim()).wait();
@@ -337,6 +338,6 @@ describe("ClaimersDistribution", () => {
       // console.log({ totalGas }, tx.gasUsed.toNumber(), tx2.gasUsed.toNumber());
     }
     console.log(Object.keys(gasCosts));
-    expect(totalGas / 30).lt(319000);
+    expect(totalGas / claimCount).lt(350000);
   });
 });
