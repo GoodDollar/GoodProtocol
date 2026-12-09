@@ -36,11 +36,264 @@ export const printDeploy = async (
     return c.deployed();
   }
   if (c.wait) {
-    await c.wait();
+    const receipt = await c.wait();
     console.log("tx done:", c.hash);
-    return c.wait();
+    return receipt;
   }
   return c;
+};
+
+const LOCAL_NETWORKS = new Set([
+  "hardhat",
+  "localhost",
+  "develop",
+  "develop-mainnet",
+  "test",
+  "dapptest",
+  "dapptest-mainnet"
+]);
+
+const getTraceProvider = (customProvider?: any) =>
+  customProvider ||
+  (process.env.TRACE_RPC_URL ? new ethers.providers.JsonRpcProvider(process.env.TRACE_RPC_URL) : ethers.provider);
+
+const isLocalTraceExempt = (customProvider?: any) =>
+  !customProvider && !process.env.TRACE_RPC_URL && LOCAL_NETWORKS.has(network.name);
+
+const isRecordedInRelease = (address: string, targetNetwork = network.name) => {
+  const netRelease = dao[targetNetwork];
+  if (!netRelease) return false;
+  const target = address.toLowerCase();
+  return Object.values(netRelease).some(v => typeof v === "string" && v.toLowerCase() === target);
+};
+
+const validatePrestateTraceEntry = (entry: any, blockNum: number, index: number, context: string) => {
+  if (!entry || typeof entry !== "object") {
+    throw new Error(`Invalid trace entry at index ${index} in block ${blockNum} (${context})`);
+  }
+  if (entry.error) {
+    throw new Error(`Trace error in block ${blockNum} at index ${index} (${context}): ${entry.error}`);
+  }
+  const diff = entry.result ?? entry;
+  if (
+    !diff ||
+    typeof diff !== "object" ||
+    !diff.pre ||
+    typeof diff.pre !== "object" ||
+    !diff.post ||
+    typeof diff.post !== "object"
+  ) {
+    throw new Error(`Missing pre/post state diff in block ${blockNum} at index ${index} (${context})`);
+  }
+  return diff;
+};
+
+export const assertTraceProviderReady = async (customProvider?: any, refProvider: any = ethers.provider) => {
+  const traceProvider = getTraceProvider(customProvider);
+  const latestBlockNum = await refProvider.getBlockNumber();
+
+  if (traceProvider !== refProvider) {
+    const [refNet, traceNet] = await Promise.all([refProvider.getNetwork(), traceProvider.getNetwork()]);
+    if (refNet.chainId !== traceNet.chainId) {
+      throw new Error(
+        `TRACE_RPC_URL chainId mismatch: expected ${refNet.chainId} (${network.name}), got ${traceNet.chainId}`
+      );
+    }
+  }
+
+  try {
+    // Probe latest block (stepping back up to 5 blocks if empty) so we validate real entry diff shapes when available
+    let probeBlockNum = latestBlockNum;
+    let probeBlock = await traceProvider.getBlock(probeBlockNum);
+    for (let step = 0; step < 5 && probeBlockNum > 0 && (!probeBlock?.transactions || probeBlock.transactions.length === 0); step++) {
+      probeBlockNum -= 1;
+      probeBlock = await traceProvider.getBlock(probeBlockNum);
+    }
+
+    const blockHex = ethers.utils.hexValue(probeBlockNum);
+    const traces = await traceProvider.send("debug_traceBlockByNumber", [
+      blockHex,
+      { tracer: "prestateTracer", tracerConfig: { diffMode: true } }
+    ]);
+    if (!Array.isArray(traces)) {
+      throw new Error(`Unexpected debug_traceBlockByNumber response type: ${typeof traces}`);
+    }
+    if (probeBlock?.transactions && traces.length !== probeBlock.transactions.length) {
+      throw new Error(
+        `Incomplete trace response at block ${probeBlockNum}: expected ${probeBlock.transactions.length} trace(s), got ${traces.length}`
+      );
+    }
+    for (let i = 0; i < traces.length; i++) {
+      validatePrestateTraceEntry(traces[i], probeBlockNum, i, "pre-flight");
+    }
+    return true;
+  } catch (err: any) {
+    if (isLocalTraceExempt(customProvider)) {
+      console.warn(
+        `skipping debug_traceBlockByNumber poison check on local network '${network.name}': ${err.message || err}`
+      );
+      return false;
+    }
+    throw new Error(
+      `Trace RPC pre-flight failed for debug_traceBlockByNumber (prestateTracer) on network '${network.name}'. ` +
+        `Provide a debug-capable RPC via TRACE_RPC_URL before deploying non-atomic proxies. ` +
+        `Underlying error: ${err.message || err}`
+    );
+  }
+};
+
+export const verifyProxyNotPoisoned = async (
+  proxyAddress: string,
+  allowedTxHashes: string[],
+  fromBlock: number,
+  toBlock: number,
+  finalInitTxHash?: string,
+  customProvider?: any,
+  refProvider?: any
+) => {
+  const target = proxyAddress.toLowerCase();
+  const allowed = new Set(allowedTxHashes.filter(Boolean).map(h => h.toLowerCase()));
+  const stopHash = finalInitTxHash?.toLowerCase();
+  const traceProvider = getTraceProvider(customProvider);
+  const canonicalProvider = refProvider || (!customProvider ? ethers.provider : undefined);
+
+  if (canonicalProvider && traceProvider !== canonicalProvider) {
+    const [refNet, traceNet] = await Promise.all([canonicalProvider.getNetwork(), traceProvider.getNetwork()]);
+    if (refNet.chainId !== traceNet.chainId) {
+      throw new Error(
+        `TRACE_RPC_URL chainId mismatch: expected ${refNet.chainId}, got ${traceNet.chainId} while verifying proxy ${proxyAddress}`
+      );
+    }
+  }
+
+  console.log("verifying proxy not poisoned:", {
+    proxyAddress,
+    fromBlock,
+    toBlock,
+    allowedTxHashes: Array.from(allowed)
+  });
+
+  const seenAllowed = new Set<string>();
+  let sawStopHash = !stopHash;
+
+  for (let blockNum = fromBlock; blockNum <= toBlock; blockNum++) {
+    const blockHex = ethers.utils.hexValue(blockNum);
+    let traces: any[];
+    try {
+      traces = await traceProvider.send("debug_traceBlockByNumber", [
+        blockHex,
+        { tracer: "prestateTracer", tracerConfig: { diffMode: true } }
+      ]);
+    } catch (err: any) {
+      if (isLocalTraceExempt(customProvider)) {
+        console.warn(
+          `skipping debug_traceBlockByNumber poison check on local network '${network.name}': ${err.message || err}`
+        );
+        return;
+      }
+      throw new Error(
+        `Failed to run debug_traceBlockByNumber (prestateTracer) at block ${blockNum} for proxy ${proxyAddress}. ` +
+          `Provide a debug-capable RPC via TRACE_RPC_URL. Underlying error: ${err.message || err}`
+      );
+    }
+
+    if (!Array.isArray(traces)) {
+      throw new Error(
+        `Invalid debug_traceBlockByNumber response at block ${blockNum} for proxy ${proxyAddress}: expected array`
+      );
+    }
+
+    const shouldVerifyBlockHash = Boolean(canonicalProvider && traceProvider !== canonicalProvider);
+    const [traceBlock, refBlock] = await Promise.all([
+      traceProvider.getBlock(blockNum),
+      shouldVerifyBlockHash ? canonicalProvider.getBlock(blockNum) : Promise.resolve(undefined)
+    ]);
+
+    if (shouldVerifyBlockHash) {
+      if (!traceBlock?.hash || !refBlock?.hash || traceBlock.hash.toLowerCase() !== refBlock.hash.toLowerCase()) {
+        throw new Error(
+          `Block hash mismatch at block ${blockNum} between deployment RPC (${refBlock?.hash}) and trace RPC (${traceBlock?.hash})`
+        );
+      }
+    }
+
+    const canonicalBlock = refBlock || traceBlock;
+    if (!canonicalBlock || !Array.isArray(canonicalBlock.transactions)) {
+      throw new Error(
+        `Failed to fetch canonical transaction list for block ${blockNum} while verifying proxy ${proxyAddress}`
+      );
+    }
+
+    if (traces.length !== canonicalBlock.transactions.length) {
+      throw new Error(
+        `Incomplete trace response at block ${blockNum} for proxy ${proxyAddress}: ` +
+          `expected ${canonicalBlock.transactions.length} trace(s), got ${traces.length}`
+      );
+    }
+
+    for (let i = 0; i < traces.length; i++) {
+      const entry = traces[i];
+      if (!entry || typeof entry !== "object") {
+        throw new Error(`Invalid trace entry at index ${i} in block ${blockNum} for proxy ${proxyAddress}`);
+      }
+      const expectedTxHash = String(canonicalBlock.transactions[i] || "").toLowerCase();
+      if (!expectedTxHash) {
+        throw new Error(`Missing canonical txHash at index ${i} in block ${blockNum} for proxy ${proxyAddress}`);
+      }
+      if (entry.txHash && entry.txHash.toLowerCase() !== expectedTxHash) {
+        throw new Error(
+          `Trace txHash mismatch at block ${blockNum} index ${i} for proxy ${proxyAddress}: ` +
+            `expected ${expectedTxHash}, got ${entry.txHash}`
+        );
+      }
+      const txHash = expectedTxHash;
+      const diff = validatePrestateTraceEntry(entry, blockNum, i, `tx ${txHash} on proxy ${proxyAddress}`);
+
+      const postTarget = Object.entries<any>(diff.post).find(([k]) => k.toLowerCase() === target)?.[1];
+      const preTarget = Object.entries<any>(diff.pre).find(([k]) => k.toLowerCase() === target)?.[1];
+
+      // In prestateTracer diffMode, pre retains original code/nonce even on a pure native-balance transfer.
+      // Only treat code/nonce changes in post, storage writes/deletions, or full account removal (pre without post) as modifications.
+      const modifiedTarget = Boolean(
+        (postTarget &&
+          (postTarget.code !== undefined ||
+            postTarget.nonce !== undefined ||
+            (postTarget.storage && Object.keys(postTarget.storage).length > 0))) ||
+          (preTarget?.storage && Object.keys(preTarget.storage).length > 0) ||
+          (preTarget && !postTarget)
+      );
+
+      if (modifiedTarget && !allowed.has(txHash)) {
+        throw new Error(
+          `CRITICAL: Unexpected state modification on proxy ${proxyAddress} in block ${blockNum} by tx ${txHash}! ` +
+            `Possible UUPSProxy storage poisoning attack.`
+        );
+      }
+
+      if (allowed.has(txHash)) {
+        seenAllowed.add(txHash);
+      }
+
+      if (stopHash && blockNum === toBlock && txHash === stopHash) {
+        sawStopHash = true;
+        break;
+      }
+    }
+  }
+
+  const missingAllowed = Array.from(allowed).filter(h => !seenAllowed.has(h));
+  if (missingAllowed.length > 0) {
+    throw new Error(
+      `Expected deployment/initialization tx(s) not observed in traced blocks ${fromBlock}..${toBlock} for proxy ${proxyAddress}: ${missingAllowed.join(", ")}`
+    );
+  }
+  if (!sawStopHash) {
+    throw new Error(
+      `Expected finalInitTxHash ${finalInitTxHash} not observed in block ${toBlock} for proxy ${proxyAddress}`
+    );
+  }
+
+  console.log("proxy verified clean (no unexpected state modifications):", proxyAddress);
 };
 
 export const countTotalGas = async (tx, name) => {
@@ -72,6 +325,7 @@ export const deploySuperGoodDollar = async (
   ).then(printDeploy)) as Contract;
 
   console.log("supergoodollar logic deployed:", SuperGoodDollar.address);
+  await assertTraceProviderReady();
   const uupsFactory = await ethers.getContractFactory("UUPSProxy");
   const GoodDollarProxy = (await deployDeterministic(
     {
@@ -80,15 +334,43 @@ export const deploySuperGoodDollar = async (
     },
     []
   ).then(printDeploy)) as Contract;
+  const gdDeployReceipt: TransactionReceipt | undefined = (GoodDollarProxy as any).deployReceipt;
   console.log("supergoodollar proxy deployed:", GoodDollarProxy.address);
+
+  const existingGdImpl = gdDeployReceipt
+    ? ethers.constants.AddressZero
+    : await getImplementationAddress(ethers.provider, GoodDollarProxy.address).catch(() => ethers.constants.AddressZero);
+  if (!gdDeployReceipt && (existingGdImpl === ethers.constants.AddressZero || !isRecordedInRelease(GoodDollarProxy.address))) {
+    throw new Error(
+      `Refusing to reuse pre-existing SuperGoodDollar proxy ${GoodDollarProxy.address} without a deployment receipt ` +
+        `and recorded verified release in releases/deployment.json for '${network.name}'; verify prior proxy state history before retrying.`
+    );
+  }
+
+  let gdInitProxyReceipt: TransactionReceipt | undefined;
+  let gdInitProxyError: any;
   try {
-    await GoodDollarProxy.initializeProxy(SuperGoodDollar.address).then(printDeploy);
+    gdInitProxyReceipt = (await GoodDollarProxy.initializeProxy(SuperGoodDollar.address).then(
+      printDeploy
+    )) as TransactionReceipt;
   } catch (e) {
+    gdInitProxyError = e;
     console.log("failed initialized supergd proxy. probably already was init");
+  }
+  if (gdDeployReceipt && gdInitProxyError) {
+    await verifyProxyNotPoisoned(
+      GoodDollarProxy.address,
+      [gdDeployReceipt.transactionHash],
+      gdDeployReceipt.blockNumber,
+      await ethers.provider.getBlockNumber()
+    );
+    throw gdInitProxyError;
   }
   console.log("supergoodollar proxy initialized:", GoodDollarProxy.address);
   let OutFlowNFT = await ethers.getContractAt("ConstantOutflowNFT", ethers.constants.AddressZero);
   let InFlowNFT = await ethers.getContractAt("ConstantOutflowNFT", ethers.constants.AddressZero);
+  let outNftInitProxyReceipt: TransactionReceipt | undefined;
+  let inNftInitProxyReceipt: TransactionReceipt | undefined;
 
   if (withNFTs) {
     OutFlowNFT = (await deployDeterministic(
@@ -107,17 +389,64 @@ export const deploySuperGoodDollar = async (
       []
     ).then(printDeploy)) as Contract;
 
+    for (const [label, nftProxy] of [
+      ["OutFlowNFT", OutFlowNFT],
+      ["InFlowNFT", InFlowNFT]
+    ] as const) {
+      if (!(nftProxy as any).deployReceipt) {
+        const nftImpl = await getImplementationAddress(ethers.provider, nftProxy.address).catch(
+          () => ethers.constants.AddressZero
+        );
+        if (nftImpl === ethers.constants.AddressZero || !isRecordedInRelease(GoodDollarProxy.address)) {
+          throw new Error(
+            `Refusing to reuse pre-existing ${label} proxy ${nftProxy.address} without a deployment receipt ` +
+              `and recorded verified release in releases/deployment.json for '${network.name}'; verify prior proxy state history before retrying.`
+          );
+        }
+      }
+    }
+
     console.log("initializing superfluid nfts proxies");
-    await OutFlowNFT.initializeProxy(superfluidOutflowNFTLogic);
-    await InFlowNFT.initializeProxy(superfluidInflowNFTLogic);
+    outNftInitProxyReceipt = (await OutFlowNFT.initializeProxy(superfluidOutflowNFTLogic).then(
+      printDeploy
+    )) as TransactionReceipt;
+    inNftInitProxyReceipt = (await InFlowNFT.initializeProxy(superfluidInflowNFTLogic).then(
+      printDeploy
+    )) as TransactionReceipt;
   }
+  let gdInitReceipt: TransactionReceipt | undefined;
+  let gdInitError: any;
   console.log("initializing supergooddollar");
   try {
-    await SuperGoodDollar.attach(GoodDollarProxy.address)[
+    gdInitReceipt = (await SuperGoodDollar.attach(GoodDollarProxy.address)[
       "initialize(string,string,uint256,address,address,address,address)"
-    ](...tokenArgs);
+    ](...tokenArgs).then(printDeploy)) as TransactionReceipt;
   } catch (e) {
+    gdInitError = e;
     console.log("failed initializing supergd. probably already was init");
+  }
+
+  if (gdDeployReceipt) {
+    const gdEndBlock = gdInitReceipt ? gdInitReceipt.blockNumber : await ethers.provider.getBlockNumber();
+    await verifyProxyNotPoisoned(
+      GoodDollarProxy.address,
+      [
+        gdDeployReceipt.transactionHash,
+        gdInitProxyReceipt?.transactionHash,
+        gdInitReceipt?.transactionHash
+      ].filter(Boolean) as string[],
+      gdDeployReceipt.blockNumber,
+      gdEndBlock,
+      gdInitReceipt?.transactionHash
+    );
+    if (gdInitError) {
+      throw gdInitError;
+    }
+  } else if (gdInitReceipt) {
+    throw new Error(
+      `SuperGoodDollar proxy ${GoodDollarProxy.address} was pre-existing without a deployment receipt but accepted initialize() in this run; ` +
+        `verify its full historical state before using it.`
+    );
   }
 
   const GoodDollar = await ethers.getContractAt("ISuperGoodDollar", GoodDollarProxy.address);
@@ -128,20 +457,52 @@ export const deploySuperGoodDollar = async (
     const constantOutflowNFT = await ethers.getContractAt("ConstantOutflowNFT", OutFlowNFT.address);
 
     console.log("initializing inflow and outflow nfts");
-    await constantOutflowNFT
+    const outNftInitReceipt = (await constantOutflowNFT
       .attach(OutFlowNFT.address)
       .initialize(
         GoodDollarProxy.address,
         (await GoodDollar.symbol()) + " Outflow NFT",
         (await GoodDollar.symbol()) + " COF"
-      );
-    await constantInflowNFT
+      )
+      .then(printDeploy)) as TransactionReceipt;
+    const inNftInitReceipt = (await constantInflowNFT
       .attach(InFlowNFT.address)
       .initialize(
         GoodDollarProxy.address,
         (await GoodDollar.symbol()) + " Inflow NFT",
         (await GoodDollar.symbol()) + " CIF"
+      )
+      .then(printDeploy)) as TransactionReceipt;
+
+    const outNftDeployReceipt: TransactionReceipt | undefined = (OutFlowNFT as any).deployReceipt;
+    if (outNftDeployReceipt) {
+      await verifyProxyNotPoisoned(
+        OutFlowNFT.address,
+        [
+          outNftDeployReceipt.transactionHash,
+          outNftInitProxyReceipt?.transactionHash,
+          outNftInitReceipt?.transactionHash
+        ].filter(Boolean) as string[],
+        outNftDeployReceipt.blockNumber,
+        outNftInitReceipt?.blockNumber ?? outNftInitProxyReceipt?.blockNumber ?? outNftDeployReceipt.blockNumber,
+        outNftInitReceipt?.transactionHash
       );
+    }
+
+    const inNftDeployReceipt: TransactionReceipt | undefined = (InFlowNFT as any).deployReceipt;
+    if (inNftDeployReceipt) {
+      await verifyProxyNotPoisoned(
+        InFlowNFT.address,
+        [
+          inNftDeployReceipt.transactionHash,
+          inNftInitProxyReceipt?.transactionHash,
+          inNftInitReceipt?.transactionHash
+        ].filter(Boolean) as string[],
+        inNftDeployReceipt.blockNumber,
+        inNftInitReceipt?.blockNumber ?? inNftInitProxyReceipt?.blockNumber ?? inNftDeployReceipt.blockNumber,
+        inNftInitReceipt?.transactionHash
+      );
+    }
   }
   return GoodDollar;
 };
@@ -174,10 +535,23 @@ export const deployDeterministic = async (
       const code = await ethers.provider.getCode(proxyAddr);
       if (code && code !== "0x") {
         const implAddr = await getImplementationAddress(ethers.provider, proxyAddr).catch(e => "0x");
-        if (implAddr && implAddr !== "0x") {
+        if (
+          contract.withProxyFactory === false &&
+          (implAddr === "0x" || implAddr === ethers.constants.AddressZero || !isRecordedInRelease(proxyAddr, networkName))
+        ) {
+          throw new Error(
+            `Refusing to reuse pre-existing non-atomic ERC1967Proxy ${proxyAddr} (${contract.name}) without a recorded ` +
+              `verified release in releases/deployment.json for '${networkName}'; verify prior proxy state history before retrying.`
+          );
+        }
+        if (implAddr && implAddr !== "0x" && implAddr !== ethers.constants.AddressZero) {
           console.log("proxy exists and impl set already:", contract.name, proxyAddr, implAddr);
           return Contract.attach(proxyAddr);
         }
+      }
+
+      if (contract.withProxyFactory === false) {
+        await assertTraceProviderReady();
       }
 
       console.log("Deploying:", contract.name, "using proxyfactory", {
@@ -192,12 +566,15 @@ export const deployDeterministic = async (
       console.log("implementation deployed:", contract.name, impl.address);
       await countTotalGas(tx, contract.name);
       let tx2;
+      let nonAtomicDeployReceipt: TransactionReceipt | undefined;
+      let nonAtomicInitReceipt: TransactionReceipt | undefined;
+      let nonAtomicInitError: any;
       try {
         if (contract.withProxyFactory === false) {
           console.log("deploying proxy without proxy factory", { salt, impl: impl.address, encoded });
           const proxy = await ethers.getContractFactory("contracts/utils/ProxyFactory1967.sol:ERC1967Proxy");
           tx2 = await proxyFactory.deployCode(salt, proxy.bytecode, GAS_SETTINGS);
-          await tx2.wait();
+          nonAtomicDeployReceipt = await tx2.wait();
           console.log("proxy deployed initializing...", contract.name, proxyAddr, tx2.hash);
           tx2 = await proxy.attach(proxyAddr).initialize(impl.address, encoded);
           console.log("proxy initialized:", contract.name, proxyAddr, tx2.hash);
@@ -207,8 +584,30 @@ export const deployDeterministic = async (
         }
         await countTotalGas(tx2, contract.name);
         const deployTx = await tx2.wait();
+        if (nonAtomicDeployReceipt) {
+          nonAtomicInitReceipt = deployTx;
+        }
       } catch (e) {
+        if (contract.withProxyFactory === false) {
+          nonAtomicInitError = e;
+        }
         console.error("failed to deploy proxy, assuming it exists...", e);
+      }
+
+      if (nonAtomicDeployReceipt) {
+        const endBlock = nonAtomicInitReceipt ? nonAtomicInitReceipt.blockNumber : await ethers.provider.getBlockNumber();
+        await verifyProxyNotPoisoned(
+          proxyAddr,
+          [nonAtomicDeployReceipt.transactionHash, nonAtomicInitReceipt?.transactionHash].filter(Boolean) as string[],
+          nonAtomicDeployReceipt.blockNumber,
+          endBlock,
+          nonAtomicInitReceipt?.transactionHash
+        );
+        if (nonAtomicInitError) {
+          throw nonAtomicInitError;
+        }
+      } else if (nonAtomicInitError) {
+        throw nonAtomicInitError;
       }
 
       console.log("proxy deployed:", contract.name, proxyAddr);
@@ -236,7 +635,9 @@ export const deployDeterministic = async (
 
       console.log("proxy deployed:", contract.name, proxyAddr);
 
-      return Contract.attach(proxyAddr);
+      const attached = Contract.attach(proxyAddr);
+      (attached as any).deployReceipt = deployTx;
+      return attached;
     }
   } catch (e) {
     console.log("Failed deploying contract:", { contract });

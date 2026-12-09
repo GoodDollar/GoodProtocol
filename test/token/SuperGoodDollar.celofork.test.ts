@@ -147,6 +147,63 @@ describe("SuperGoodDollar - Celo fork agreement guards", function () {
     expect(await poolFlowRate(eve, pool)).equal(0);
   });
 
+  it("paused: accrued GDA flow with buffer above minimumDeposit refunds buffer on decrease and close", async function () {
+    const { pool } = await networkHelpers.loadFixture(upgraded);
+    const highRate = flowRate.mul(10); // ~10 G$/hr -> ~40 G$ buffer (well above 1 G$ minimumDeposit)
+    await distributeFlow(alice, pool, highRate);
+
+    const host = await ethers.getContractAt(
+      ["function getAgreementClass(bytes32 agreementType) view returns (address)"],
+      await gd.getHost()
+    );
+    const gdaAddress = await host.getAgreementClass(
+      ethers.utils.keccak256(ethers.utils.toUtf8Bytes("org.superfluid-finance.agreements.GeneralDistributionAgreement.v1"))
+    );
+    // Verify GDAv1 does not escrow buffers in its own universal-index slot (account == gdaAddress)
+    const gdaEscrowSlot = await gd.getAgreementStateSlot(gdaAddress, gdaAddress, 0, 2);
+    expect(gdaEscrowSlot[0]).equal(ethers.constants.HashZero);
+    expect(gdaEscrowSlot[1]).equal(ethers.constants.HashZero);
+
+    await networkHelpers.time.increase(1800);
+    const [availableBeforeDecrease, depositBeforeDecrease] = await gd.realtimeBalanceOfNow(alice.address);
+    expect(depositBeforeDecrease).gt(tenDollars);
+
+    await gd.pause();
+
+    await distributeFlow(alice, pool, highRate.div(2));
+    const [availableAfterDecrease, depositAfterDecrease] = await gd.realtimeBalanceOfNow(alice.address);
+    expect(depositAfterDecrease).gt(0);
+    expect(depositAfterDecrease).lt(depositBeforeDecrease);
+    // released buffer is credited back to available balance (minus at most 1-2s of accrued flow)
+    expect(availableAfterDecrease).gt(availableBeforeDecrease);
+
+    await distributeFlow(alice, pool, 0);
+    const [, depositAfterClose] = await gd.realtimeBalanceOfNow(alice.address);
+    expect(depositAfterClose).equal(0);
+    expect(await poolFlowRate(alice, pool)).equal(0);
+  });
+
+  it("paused: insolvent GDA pool distributor (bailout) can be liquidated and releases buffer", async function () {
+    const { pool } = await networkHelpers.loadFixture(upgraded);
+    await gd.mint(eve.address, ethers.utils.parseEther("100"));
+    await distributeFlow(eve, pool, flowRate.mul(10));
+    const [available, deposit] = await gd.realtimeBalanceOfNow(eve.address);
+    expect(deposit).gt(0);
+
+    // advance past both available balance and buffer so the account is insolvent (bailout path)
+    const actualRate = await poolFlowRate(eve, pool);
+    await networkHelpers.time.increase(available.add(deposit).div(actualRate).add(600));
+    expect(await gd.isAccountCriticalNow(eve.address)).equal(true);
+    expect(await gd.isAccountSolventNow(eve.address)).equal(false);
+
+    await gd.pause();
+
+    await gdaForwarder.connect(owner).distributeFlow(GOODDOLLAR, eve.address, pool.address, 0, "0x", tx);
+    expect(await poolFlowRate(eve, pool)).equal(0);
+    const [, depositAfter] = await gd.realtimeBalanceOfNow(eve.address);
+    expect(depositAfter).equal(0);
+  });
+
   it("paused: pools can still be created and units updated", async function () {
     const { pool } = await networkHelpers.loadFixture(upgraded);
     await gd.pause();
