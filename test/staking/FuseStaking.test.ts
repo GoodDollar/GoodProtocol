@@ -123,7 +123,7 @@ describe("FuseStakingV3", () => {
     try {
       const { nameService, genericCall } = await createDAO();
       const ubi = await upgrades.deployProxy(await ethers.getContractFactory("UBISchemeV2"), [nameService.address, 1000]);
-      await genericCall(ubi.address, ubi.interface.encodeFunctionData("setClaimPeriod", [7]));
+      await genericCall(ubi.address, ubi.interface.encodeFunctionData("setClaimPeriod", [7, 0]));
       const start = (await ubi.periodStart()).toNumber();
       const windowDay = (await ubi.pendingClaimPeriodStartDay()).toNumber();
       await time.increaseTo(start + windowDay * 86400);

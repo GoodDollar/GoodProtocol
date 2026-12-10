@@ -571,17 +571,17 @@ describe("UBISchemeV2", () => {
     const ubiNew = await deployNewUbi();
     expect(await ubiNew.claimPeriod()).to.equal(1);
 
-    await expect(ubiNew.connect(claimer7).setClaimPeriod(2)).to.be.reverted;
+    await expect(ubiNew.connect(claimer7).setClaimPeriod(2, 0)).to.be.reverted;
 
     await genericCall(
       ubiNew.address,
-      ubiNew.interface.encodeFunctionData("setClaimPeriod", [2])
+      ubiNew.interface.encodeFunctionData("setClaimPeriod", [2, 0])
     );
     expect(await ubiNew.claimPeriod()).to.equal(1);
     expect(await ubiNew.pendingClaimPeriod()).to.equal(2);
     await impersonateAccount(avatar);
     await setBalance(avatar, ethers.utils.parseEther("1"));
-    await expect(ubiNew.connect(ethers.provider.getSigner(avatar)).setClaimPeriod(0)).to.be.revertedWith(
+    await expect(ubiNew.connect(ethers.provider.getSigner(avatar)).setClaimPeriod(0, 0)).to.be.revertedWith(
       "claim period must be at least 1 day"
     );
     await stopImpersonatingAccount(avatar);
@@ -628,7 +628,7 @@ describe("UBISchemeV2", () => {
       const today = Math.floor(((await time.latest()) - start) / ONE_DAY);
       await time.increaseTo(start + (today + 1) * ONE_DAY);
       await genericCall(scheme.address, scheme.interface.encodeFunctionData("setCycleLength", [cycleLength]));
-      await genericCall(scheme.address, scheme.interface.encodeFunctionData("setClaimPeriod", [length]));
+      await genericCall(scheme.address, scheme.interface.encodeFunctionData("setClaimPeriod", [length, 0]));
       const windowDay = (await scheme.pendingClaimPeriodStartDay()).toNumber();
       const windowStart = start + windowDay * ONE_DAY;
       await time.increaseTo(windowStart);
@@ -743,7 +743,7 @@ describe("UBISchemeV2", () => {
         const initialPool = await scheme.dailyCyclePool();
         await time.increaseTo(windowStart + ONE_DAY / 2);
         await expect(
-          genericCall(scheme.address, scheme.interface.encodeFunctionData("setClaimPeriod", [newPeriod]))
+          genericCall(scheme.address, scheme.interface.encodeFunctionData("setClaimPeriod", [newPeriod, 0]))
         ).to.emit(scheme, "ClaimPeriodScheduled").withArgs(newPeriod, windowDay + oldPeriod);
         expect(await scheme.claimPeriod()).to.equal(oldPeriod);
         expect(await scheme.dailyUbi()).to.equal(initialPayout);
@@ -781,9 +781,9 @@ describe("UBISchemeV2", () => {
     it("replaces a pending change without moving the current window's end", async () => {
       const { scheme, windowStart, windowDay } = await deployPeriodUbi();
       await scheme.connect(claimer5).claim();
-      await genericCall(scheme.address, scheme.interface.encodeFunctionData("setClaimPeriod", [14]));
+      await genericCall(scheme.address, scheme.interface.encodeFunctionData("setClaimPeriod", [14, 0]));
       await time.increaseTo(windowStart + 6 * ONE_DAY);
-      await genericCall(scheme.address, scheme.interface.encodeFunctionData("setClaimPeriod", [2]));
+      await genericCall(scheme.address, scheme.interface.encodeFunctionData("setClaimPeriod", [2, 0]));
       expect(await scheme.pendingClaimPeriodStartDay()).to.equal(windowDay + 7);
       expect(await scheme.claimPeriod()).to.equal(7);
       await time.increaseTo(windowStart + 7 * ONE_DAY);
@@ -794,7 +794,7 @@ describe("UBISchemeV2", () => {
     it("uses the scheduled boundary even when claims skip the first new windows", async () => {
       const { scheme, windowStart, windowDay } = await deployPeriodUbi();
       await scheme.connect(claimer5).claim();
-      await genericCall(scheme.address, scheme.interface.encodeFunctionData("setClaimPeriod", [2]));
+      await genericCall(scheme.address, scheme.interface.encodeFunctionData("setClaimPeriod", [2, 0]));
       await time.increaseTo(windowStart + 12 * ONE_DAY);
       await scheme.setDay();
       expect(await scheme.currentDay()).to.equal(windowDay + 12);
@@ -883,7 +883,7 @@ describe("UBISchemeV2", () => {
       const { scheme, windowStart } = await deployPeriodUbi(7, 30, 2);
       await scheme.connect(claimer5).claim();
       await scheme.connect(claimer6).claim();
-      await genericCall(scheme.address, scheme.interface.encodeFunctionData("setClaimPeriod", [2]));
+      await genericCall(scheme.address, scheme.interface.encodeFunctionData("setClaimPeriod", [2, 0]));
       await time.increaseTo(windowStart + 7 * ONE_DAY);
       const firstPool = BN.from(23000000).mul(2).div(30);
       const estimate = await scheme.connect(claimer5)["checkEntitlement()"]();
@@ -978,7 +978,7 @@ describe("UBISchemeV2", () => {
         "Initializable: contract is already initialized"
       );
 
-      await genericCall(upgraded.address, upgraded.interface.encodeFunctionData("setClaimPeriod", [7]));
+      await genericCall(upgraded.address, upgraded.interface.encodeFunctionData("setClaimPeriod", [7, 0]));
       expect(await upgraded.claimPeriod()).to.equal(1);
       expect(await upgraded.pendingClaimPeriodStartDay()).to.equal(day.add(1));
       expect(await upgraded.dailyUbi()).to.equal(payout);
@@ -991,6 +991,43 @@ describe("UBISchemeV2", () => {
       expect(await upgraded.dailyCyclePool()).to.equal(nextPool);
       expect(await upgraded.getClaimerCount(day)).to.equal(2);
       expect(await upgraded.getClaimerCount(day.add(1))).to.equal(1);
+    });
+
+    it("applies avgClaimers override at transition without affecting current window or later windows", async () => {
+      const { scheme, windowStart } = await deployPeriodUbi(1, 30, 100);
+      await scheme.connect(claimer5).claim();
+      const firstPayout = await scheme.dailyUbi();
+
+      await genericCall(scheme.address, scheme.interface.encodeFunctionData("setClaimPeriod", [7, 200]));
+      expect(await scheme.pendingAvgClaimers()).to.equal(200);
+      expect(await scheme.dailyUbi()).to.equal(firstPayout);
+      expect(await scheme.minActiveUsers()).to.equal(96);
+
+      const expectedPool = (await goodDollar.balanceOf(scheme.address)).mul(7).div(30);
+      const expectedDivisor = Math.floor((200 * 10500) / 10000);
+      const expectedPayout = expectedPool.div(expectedDivisor);
+      expect(await scheme.estimateNextDailyUBI()).to.equal(expectedPayout);
+
+      await time.increaseTo(windowStart + ONE_DAY);
+      expect(await scheme.connect(claimer5)["checkEntitlement()"]()).to.equal(expectedPayout);
+      await expect(scheme.connect(claimer5).claim()).to.emit(scheme, "UBIClaimed").withArgs(claimer5.address, expectedPayout);
+      expect(await scheme.pendingAvgClaimers()).to.equal(0);
+      expect(await scheme.minActiveUsers()).to.equal(200);
+
+      await scheme.connect(claimer6).claim();
+      await time.increaseTo(windowStart + 8 * ONE_DAY);
+      const secondPool = expectedPool;
+      const secondPayout = secondPool.div(200);
+      expect(await scheme.connect(claimer5)["checkEntitlement()"]()).to.equal(secondPayout);
+      await expect(scheme.connect(claimer5).claim()).to.emit(scheme, "UBIClaimed").withArgs(claimer5.address, secondPayout);
+
+      await genericCall(scheme.address, scheme.interface.encodeFunctionData("setClaimPeriod", [1, 50]));
+      await time.increaseTo(windowStart + 15 * ONE_DAY);
+      const shortenedPool = (await goodDollar.balanceOf(scheme.address)).mul(1).div(30);
+      const shortenedDivisor = Math.floor((50 * 10500) / 10000);
+      const shortenedPayout = shortenedPool.div(shortenedDivisor);
+      expect(await scheme.connect(claimer5)["checkEntitlement()"]()).to.equal(shortenedPayout);
+      await expect(scheme.connect(claimer5).claim()).to.emit(scheme, "UBIClaimed").withArgs(claimer5.address, shortenedPayout);
     });
   });
 });

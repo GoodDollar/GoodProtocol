@@ -1,5 +1,5 @@
 import { ethers, upgrades } from "hardhat";
-import { loadFixture, time } from "@nomicfoundation/hardhat-network-helpers";
+import { impersonateAccount, loadFixture, setBalance, stopImpersonatingAccount, time } from "@nomicfoundation/hardhat-network-helpers";
 import { expect } from "chai";
 import { ClaimersDistribution, GReputation } from "../../types";
 import { createDAO, deployUBI, advanceBlocks, increaseTime } from "../helpers";
@@ -108,7 +108,7 @@ describe("ClaimersDistribution", () => {
       await token.mint(ubi.address, 30000000);
       const monthStart = (Math.floor((await time.latest()) / ONE_MONTH) + 2) * ONE_MONTH;
       await time.increaseTo(monthStart - 3 * ONE_DAY);
-      await dao.genericCall(ubi.address, ubi.interface.encodeFunctionData("setClaimPeriod", [7]));
+      await dao.genericCall(ubi.address, ubi.interface.encodeFunctionData("setClaimPeriod", [7, 0]));
       const windowDay = (await ubi.pendingClaimPeriodStartDay()).toNumber();
       const windowStart = (await ubi.periodStart()).toNumber() + windowDay * ONE_DAY;
       await time.increaseTo(windowStart);
@@ -164,6 +164,49 @@ describe("ClaimersDistribution", () => {
       await time.increaseTo(windowStart + 7 * ONE_DAY);
       await ubi.connect(alice).claim();
       expect(await distribution.getMonthClaims(alice.address)).to.equal(2);
+    });
+
+    it("caps periods at 30 days only when reputation distribution is configured", async () => {
+      const { dao, ubi } = await loadFixture(weeklyClaims);
+      await impersonateAccount(dao.avatar);
+      await setBalance(dao.avatar, ethers.utils.parseEther("1"));
+      const governedUbi = ubi.connect(ethers.provider.getSigner(dao.avatar));
+      try {
+        await governedUbi.setClaimPeriod(30, 0);
+        const boundary = await ubi.pendingClaimPeriodStartDay();
+        for (const period of [31, 60]) {
+          await expect(governedUbi.setClaimPeriod(period, 0)).to.be.revertedWith(
+            "claim period exceeds reputation month"
+          );
+          expect(await ubi.pendingClaimPeriod()).to.equal(30);
+          expect(await ubi.pendingClaimPeriodStartDay()).to.equal(boundary);
+        }
+        await dao.setDAOAddress("GDAO_CLAIMERS", ethers.constants.AddressZero);
+        await governedUbi.setClaimPeriod(60, 0);
+        expect(await ubi.pendingClaimPeriod()).to.equal(60);
+      } finally {
+        await stopImpersonatingAccount(dao.avatar);
+      }
+    });
+
+    it("settles reputation at the next window start with a 30-day period", async () => {
+      const { dao, ubi, distribution, alice, bob } = await loadFixture(weeklyClaims);
+      await dao.genericCall(ubi.address, ubi.interface.encodeFunctionData("setClaimPeriod", [30, 0]));
+      const start = (await ubi.periodStart()).toNumber() +
+        (await ubi.pendingClaimPeriodStartDay()).toNumber() * ONE_DAY;
+      await time.increaseTo(start);
+      await ubi.connect(alice).claim();
+      await ubi.connect(bob).claim();
+      const month = await distribution.currentMonth();
+      await time.increaseTo(start + ONE_MONTH);
+      await ubi.connect(alice).claim();
+      await ubi.connect(bob).claim();
+      expect(await distribution.currentMonth()).to.equal(month.add(1));
+      expect(await distribution.lastMonthClaimed(alice.address)).to.equal(month);
+      expect(await distribution.lastMonthClaimed(bob.address)).to.equal(month);
+      const rep = await ethers.getContractAt("GReputation", dao.reputation);
+      expect(await rep.balanceOfLocal(alice.address)).to.equal(ethers.utils.parseEther("2000000"));
+      expect(await rep.balanceOfLocal(bob.address)).to.equal(ethers.utils.parseEther("2000000"));
     });
   });
 

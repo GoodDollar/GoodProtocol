@@ -115,8 +115,10 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 	uint256 public pendingClaimPeriodStartDay;
 	uint256 private _previousClaimPeriod;
 	bool private _hasCalculatedWindow;
+	uint256 public pendingAvgClaimers;
+	uint256 private _transitionAvgClaimers;
 
-	// Emits when a withdraw has been succeded
+	// Emits when a withdraw has succeeded
 	event WithdrawFromDao(uint256 prevBalance, uint256 newBalance);
 
 	// Emits when the claim window's UBI is calculated.
@@ -138,8 +140,9 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 	event ShouldWithdrawFromDAOSet(bool ShouldWithdrawFromDAO);
 
 	/**
-	 * @dev Constructor
+	 * @dev Initializer
 	 * @param _ns the DAO
+	 * @param _minActiveUsers initial minimum active users floor
 	 */
 	function initialize(
 		INameService _ns,
@@ -169,16 +172,25 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 	 * Replaces any pending change. Before UBI starts, takes effect at periodStart.
 	 * Upgrade ClaimersDistribution to timestamp-based deduplication before
 	 * enabling multi-day windows when GDAO_CLAIMERS is configured.
+	 * With GDAO_CLAIMERS configured, periods cannot exceed its 30-day month.
+	 * Before configuring GDAO_CLAIMERS, finish any transition from longer periods.
 	 * @param _newPeriod the claim period in UBI days
+	 * @param _avgClaimers expected claimers per window for the new period (0 keeps previous window count)
 	 */
-	function setClaimPeriod(uint256 _newPeriod) public {
+	function setClaimPeriod(uint256 _newPeriod, uint256 _avgClaimers) public {
 		_onlyAvatar();
 		require(_newPeriod > 0, "claim period must be at least 1 day");
+		require(
+			_newPeriod <= 30 ||
+				nameService.getAddress("GDAO_CLAIMERS") == address(0),
+			"claim period exceeds reputation month"
+		);
 		_applyClaimPeriod();
 		pendingClaimPeriodStartDay = block.timestamp < periodStart
 			? 0
 			: _currentClaimDay() + claimPeriod();
 		pendingClaimPeriod = _newPeriod;
+		pendingAvgClaimers = _avgClaimers;
 		emit ClaimPeriodScheduled(_newPeriod, pendingClaimPeriodStartDay);
 	}
 
@@ -194,8 +206,13 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 			_previousClaimPeriod = _claimPeriod == 0 ? 1 : _claimPeriod;
 			_claimPeriod = pendingClaimPeriod;
 			_claimPeriodStartDay = pendingClaimPeriodStartDay;
+			_transitionAvgClaimers = pendingAvgClaimers;
+			if (pendingAvgClaimers > 0) {
+				minActiveUsers = pendingAvgClaimers;
+			}
 			pendingClaimPeriod = 0;
 			pendingClaimPeriodStartDay = 0;
+			pendingAvgClaimers = 0;
 			currentCycleLength = 0;
 			dailyUbi = 0;
 			_hasCalculatedWindow = false;
@@ -241,6 +258,12 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 			? pendingClaimPeriodStartDay
 			: _claimPeriodStartDay;
 		if (day == startDay) {
+			if (isPendingWindow && pendingAvgClaimers > 0) {
+				return pendingAvgClaimers;
+			}
+			if (!isPendingWindow && _transitionAvgClaimers > 0) {
+				return _transitionAvgClaimers;
+			}
 			// Only the first window at a transition looks back by the old length.
 			length = isPendingWindow
 				? (_claimPeriod == 0 ? 1 : _claimPeriod)
@@ -279,14 +302,14 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 	modifier requireStarted() {
 		require(
 			paused == false && periodStart > 0 && block.timestamp >= periodStart,
-			"not in periodStarted or paused"
+			"not started or paused"
 		);
 		_;
 	}
 
 	/**
 	 * @dev Withdraws tokens from GoodDao when starting a distribution cycle.
-	 * Emits event with caller address and last day balance and the
+	 * Emits event with the previous balance and the
 	 * updated balance.
 	 */
 	function _withdrawFromDao() internal {
@@ -459,18 +482,17 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 	 */
 	function isNotNewUser(address _account) public view returns (bool) {
 		if (lastClaimed[_account] > 0) {
-			// the sender is not registered
+			// the account has already claimed
 			return true;
 		}
 		return false;
 	}
 
 	/**
-	 * @dev Transfers `amount` DAO tokens to `account`. Updates stats
+	 * @dev Transfers `amount` DAO tokens to `target`. Updates stats
 	 * and emits an event in case of claimed.
-	 * In case that `isFirstTime` is true, it awards the user.
-	 * @param _account the account which recieves the funds
-	 * @param _target the recipient of funds
+	 * @param _account the claimer identity
+	 * @param _target the account which receives the funds
 	 * @param _amount the amount to transfer
 	 */
 	function _transferTokens(
@@ -526,11 +548,14 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 			_dailyCyclePool = nextDailyPool;
 		}
 
+		uint256 _minActiveUsers = isPendingWindow && pendingAvgClaimers > 0
+			? pendingAvgClaimers
+			: minActiveUsers;
 		_dailyUbi =
 			_dailyCyclePool /
 			max(
 				(_previousClaimers(nextDay, length) * reserveFactor) / 10000,
-				max(minActiveUsers, 1)
+				max(_minActiveUsers, 1)
 			);
 
 		return _dailyUbi;
@@ -561,7 +586,7 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 
 	/**
 	 * @dev Function for claiming UBI. Requires contract to be active. Calls distributionFormula,
-	 * calculats the amount the account can claims, and transfers the amount to the account.
+	 * calculates the amount the account can claim, and transfers the amount to the account.
 	 * Emits the address of account and amount claimed.
 	 * @param _account The claimer account
 	 * @param _target recipient of funds
@@ -581,7 +606,7 @@ contract UBISchemeV2 is DAOUpgradeableContract {
 
 	/**
 	 * @dev Function for claiming UBI. Requires contract to be active and claimer to be whitelisted.
-	 * Calls distributionFormula, calculats the amount the caller can claim, and transfers the amount
+	 * Calls distributionFormula, calculates the amount the caller can claim, and transfers the amount
 	 * to the caller. Emits the address of caller and amount claimed.
 	 * @return A bool indicating if UBI was claimed
 	 */
