@@ -89,14 +89,19 @@ contract ClaimersDistribution is DAOUpgradeableContract {
 			"ClaimersDistribution: already updated"
 		);
 		_updateMonth();
+		if (lastUpdated[_claimer] > 0) {
+			uint256 prevClaimMonth = lastUpdated[_claimer] / 30 days;
+			if (
+				prevClaimMonth < currentMonth &&
+				lastMonthClaimed[_claimer] < prevClaimMonth
+			) {
+				claimReputation(_claimer);
+			}
+		}
 
 		lastUpdated[_claimer] = block.timestamp;
 		months[currentMonth].claims[_claimer] += 1;
 		months[currentMonth].totalClaims += 1;
-
-		uint256 prevMonth = currentMonth - 1;
-		if (lastMonthClaimed[_claimer] >= prevMonth) return;
-		claimReputation(_claimer);
 	}
 
 	/**
@@ -108,21 +113,25 @@ contract ClaimersDistribution is DAOUpgradeableContract {
 	}
 
 	/**
-	 * @dev mints reputation to user according to his share in last month claims
+	 * @dev mints reputation to user according to his share in his last completed claim month
 	 * @param _claimer the user to distribute reputation to
 	 */
 	function claimReputation(address _claimer) public {
-		uint256 prevMonth = currentMonth - 1;
-		uint256 monthlyDist = months[prevMonth].monthlyDistribution;
-		uint256 userClaims = months[prevMonth].claims[_claimer];
+		_updateMonth();
+		uint256 targetMonth = lastUpdated[_claimer] > 0
+			? lastUpdated[_claimer] / 30 days
+			: currentMonth - 1;
+		if (targetMonth >= currentMonth) return;
+		uint256 monthlyDist = months[targetMonth].monthlyDistribution;
+		uint256 userClaims = months[targetMonth].claims[_claimer];
 		if (
-			lastMonthClaimed[_claimer] < prevMonth &&
+			lastMonthClaimed[_claimer] < targetMonth &&
 			userClaims > 0 &&
 			monthlyDist > 0
 		) {
-			lastMonthClaimed[_claimer] = prevMonth;
+			lastMonthClaimed[_claimer] = targetMonth;
 			uint256 userShare = (monthlyDist * userClaims) /
-				months[prevMonth].totalClaims;
+				months[targetMonth].totalClaims;
 			if (userShare > 0) {
 				GReputation grep = GReputation(
 					nameService.getAddress("REPUTATION")
@@ -130,7 +139,7 @@ contract ClaimersDistribution is DAOUpgradeableContract {
 				grep.mint(_claimer, userShare);
 				emit ReputationEarned(
 					_claimer,
-					prevMonth,
+					targetMonth,
 					userClaims,
 					userShare
 				);

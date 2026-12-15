@@ -208,6 +208,34 @@ describe("ClaimersDistribution", () => {
       expect(await rep.balanceOfLocal(alice.address)).to.equal(ethers.utils.parseEther("2000000"));
       expect(await rep.balanceOfLocal(bob.address)).to.equal(ethers.utils.parseEther("2000000"));
     });
+
+    it("settles owed reputation when a 30-day window starts on day 5 and the next claim lands in month M+2", async () => {
+      const { dao, ubi, distribution, alice, bob } = await loadFixture(weeklyClaims);
+      const month0Start = (Math.floor((await time.latest()) / ONE_MONTH) + 1) * ONE_MONTH;
+      await time.increaseTo(month0Start + 4 * ONE_DAY);
+      await dao.genericCall(ubi.address, ubi.interface.encodeFunctionData("setClaimPeriod", [30, 0]));
+      const start = (await ubi.periodStart()).toNumber() +
+        (await ubi.pendingClaimPeriodStartDay()).toNumber() * ONE_DAY;
+      await time.increaseTo(start);
+      await ubi.connect(alice).claim();
+      await ubi.connect(bob).claim();
+      const monthM = await distribution.currentMonth();
+      expect(monthM).to.equal(Math.floor(start / ONE_MONTH));
+
+      // Next 30-day window is [start + 30d, start + 60d); claiming near its end lands in M+2.
+      await time.increaseTo(start + 59 * ONE_DAY);
+      expect(Math.floor((await time.latest()) / ONE_MONTH)).to.equal(monthM.toNumber() + 2);
+      await ubi.connect(alice).claim();
+      await distribution.claimReputation(bob.address);
+      expect(await distribution.currentMonth()).to.equal(monthM.add(2));
+      expect(await distribution.lastMonthClaimed(alice.address)).to.equal(monthM);
+      expect(await distribution.lastMonthClaimed(bob.address)).to.equal(monthM);
+      const rep = await ethers.getContractAt("GReputation", dao.reputation);
+      expect(await rep.balanceOfLocal(alice.address)).to.equal(ethers.utils.parseEther("2000000"));
+      expect(await rep.balanceOfLocal(bob.address)).to.equal(ethers.utils.parseEther("2000000"));
+      await expect(distribution.claimReputation(alice.address)).not.to.be.reverted;
+      expect(await rep.balanceOfLocal(alice.address)).to.equal(ethers.utils.parseEther("2000000"));
+    });
   });
 
   it("should initialize with monthly distribution", async () => {
